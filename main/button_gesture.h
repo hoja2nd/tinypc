@@ -16,6 +16,7 @@ typedef enum {
     BUTTON_EVENT_PRESS,
     BUTTON_EVENT_RELEASE,
     BUTTON_EVENT_APP_UPDATE,
+    BUTTON_EVENT_NETWORK_UPDATE,
 } button_event_t;
 
 typedef struct {

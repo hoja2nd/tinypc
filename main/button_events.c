@@ -70,9 +70,18 @@ button_event_t button_events_wait(TickType_t timeout)
     return event;
 }
 
-bool button_events_notify_app(void)
+static bool notify(button_event_t update)
 {
-    const button_event_t update = BUTTON_EVENT_APP_UPDATE;
     // Preserve room for a physical press and release even under a burst of app updates.
     return uxQueueSpacesAvailable(events) > 4 && xQueueSend(events, &update, 0) == pdTRUE;
+}
+
+bool button_events_notify_app(void)
+{
+    return notify(BUTTON_EVENT_APP_UPDATE);
+}
+
+bool button_events_notify_network(void)
+{
+    return notify(BUTTON_EVENT_NETWORK_UPDATE);
 }

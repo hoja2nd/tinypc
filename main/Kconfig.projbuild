@@ -19,4 +19,9 @@ menu "TinyPC"
         depends on !TINYPC_DIAGNOSTICS
         default y if ESPTOOLPY_FLASHSIZE_16MB
 
+    config TINYPC_NTP_SERVER
+        string "NTP server hostname"
+        depends on TINYPC_NETWORKING
+        default "time.cloudflare.com"
+
 endmenu

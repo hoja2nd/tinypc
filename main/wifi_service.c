@@ -13,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "system_clock.h"
 
 enum { COMMAND_QUEUE_LENGTH = 10, CONFIG_VERSION = 1, CONNECT_TIMEOUT_MS = 15000, SCAN_TIMEOUT_MS = 10000 };
 
@@ -171,7 +172,7 @@ static void publish(void)
     portENTER_CRITICAL(&snapshot_lock);
     published = current;
     portEXIT_CRITICAL(&snapshot_lock);
-    button_events_notify_app();
+    button_events_notify_network();
 }
 
 void wifi_service_snapshot(wifi_snapshot_t *snapshot)
@@ -267,6 +268,7 @@ static void driver_event(void *context, esp_event_base_t base, int32_t id, void 
 
 static void stop_radio(void)
 {
+    system_clock_network(false);
     current.status = WIFI_STATUS_OFF;
     current.scanning = false;
     current.nearby_count = 0;
@@ -384,6 +386,7 @@ static void begin_connection(const credentials_t *requested, bool reconnect)
     }
     if (connecting || current.status == WIFI_STATUS_CONNECTED) {
         if (esp_wifi_disconnect() == ESP_OK) {
+            system_clock_network(false);
             switching = true;
             connecting = false;
             current.status = WIFI_STATUS_CONNECTING;
@@ -422,6 +425,7 @@ static void disconnected(uint16_t reason)
     connecting = false;
     current.status = WIFI_STATUS_IDLE;
     current.connected = (wifi_network_t){0};
+    system_clock_network(false);
     switch (reason) {
     case WIFI_REASON_AUTH_EXPIRE:
     case WIFI_REASON_AUTH_FAIL:
@@ -462,6 +466,7 @@ static void connected(void)
     retries = 0;
     remember_connection();
     ESP_LOGI(TAG, "CONNECTED rssi=%d", current.connected.rssi);
+    system_clock_network(true);
 }
 
 static void finish_scan(uint16_t reason)
@@ -522,6 +527,7 @@ static void forget_network(const wifi_network_t *network)
             connecting = false;
             switching = false;
             if (driver_initialized) {
+                system_clock_network(false);
                 esp_wifi_disconnect();
                 current.status = WIFI_STATUS_IDLE;
             }

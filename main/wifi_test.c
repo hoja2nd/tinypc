@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "system_clock.h"
 #include "wifi_service.h"
 
 static const char *TAG = "wifi-test";
@@ -41,6 +42,24 @@ static bool wait_status(wifi_status_t wanted, unsigned timeout_ms)
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     return false;
+}
+
+static void test_offline_clock(void)
+{
+    struct tm local;
+    if (!system_clock_local(&local)) {
+        return;
+    }
+    time_t start = time(NULL);
+    vTaskDelay(pdMS_TO_TICKS(2100));
+    time_t elapsed = time(NULL) - start;
+    char stamp[24];
+    if (system_clock_local(&local) && elapsed >= 2 && elapsed <= 3 &&
+        strftime(stamp, sizeof(stamp), "%H:%M:%S %z", &local) > 0) {
+        ESP_LOGI(TAG, "CLOCK_OFFLINE_PASS elapsed=%lld KST=%s", (long long)elapsed, stamp);
+    } else {
+        ESP_LOGE(TAG, "FAIL offline clock did not advance");
+    }
 }
 
 static bool exercise(wifi_snapshot_t *snapshot, const char *ssid, char *password)
@@ -111,6 +130,10 @@ static void fixture(void *context)
             strncmp(snapshot.saved[0].ssid, prefix, strlen(prefix)) == 0) {
             if (wait_status(WIFI_STATUS_CONNECTED, 20000)) {
                 ESP_LOGI(TAG, "RECONNECT_AFTER_RESET_PASS");
+                struct tm local;
+                for (unsigned i = 0; i < 100 && !system_clock_local(&local); ++i) {
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
             }
             if (wifi_service_forget(&snapshot.saved[0]) == ESP_OK) {
                 for (unsigned retry = 0; retry < 60 && snapshot.saved_count != 0; ++retry) {
@@ -120,6 +143,7 @@ static void fixture(void *context)
             }
             if (snapshot.saved_count == 0 && wifi_service_enable(false) == ESP_OK && wait_status(WIFI_STATUS_OFF, 5000)) {
                 ESP_LOGI(TAG, "FORGET_DISABLE_PASS");
+                test_offline_clock();
             } else {
                 ESP_LOGE(TAG, "FAIL test cleanup");
             }

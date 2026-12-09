@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include "app.h"
 #include "board.h"
 #include "button_events.h"
@@ -23,6 +24,7 @@
 #include "storage.h"
 #include "text_editor.h"
 #ifdef CONFIG_TINYPC_NETWORKING
+#include "system_clock.h"
 #include "wifi_app.h"
 #include "wifi_service.h"
 #endif
@@ -70,7 +72,7 @@ static const char *const view_names[] = {
 };
 static const char *const event_names[] = {
     "none", "left_tap", "right_tap", "both_tap", "left_hold", "right_hold", "both_hold",
-    "left_extended", "both_extended", "press", "release", "app_update",
+    "left_extended", "both_extended", "press", "release", "app_update", "network_update",
 };
 enum { SUBMIT, KEEP_EDITING, CANCEL_INPUT, URL_SUGGESTIONS, RECENT_INPUT, PASSWORD_MODE, EDITOR_ITEM_COUNT };
 static const char *const editor_items[] = {
@@ -579,6 +581,31 @@ static const app_t *const apps[] = {
 };
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
 
+#ifdef CONFIG_TINYPC_NETWORKING
+static void render_home_status(bool force)
+{
+    enum { X = 130 };
+    static char last[19];
+    static const char *const wifi[] = {"Wi-Fi off", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi OK"};
+    struct tm local;
+    char clock[6] = "--:--";
+    if (system_clock_local(&local)) {
+        strftime(clock, sizeof(clock), "%H:%M", &local);
+    }
+    char status[sizeof(last)];
+    snprintf(status, sizeof(status), "%s  %s", wifi[wifi_service_status()], clock);
+    if (!force && strcmp(status, last) == 0) {
+        return;
+    }
+    strcpy(last, status);
+    ESP_ERROR_CHECK(display_fill(X, 8, BOARD_LCD_WIDTH - X, 10, PANEL));
+    ESP_ERROR_CHECK(display_text(X, 9, status, ACCENT, PANEL));
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+    ESP_LOGI(TAG, "HOME_STATUS %s", status);
+#endif
+}
+#endif
+
 static void render_home(const shell_t *shell, bool new_page)
 {
     if (new_page) {
@@ -588,6 +615,9 @@ static void render_home(const shell_t *shell, bool new_page)
         line(113, "Both tap: screen off", MUTED);
         line(123, "Both hold 1.4s: power off", MUTED);
     }
+#ifdef CONFIG_TINYPC_NETWORKING
+    render_home_status(new_page);
+#endif
     unsigned first = (shell->home_choice / MENU_ROWS) * MENU_ROWS;
     for (unsigned row = 0; row < MENU_ROWS; ++row) {
         unsigned index = first + row;
@@ -646,6 +676,9 @@ static void route_input(shell_t *shell, button_event_t event)
 void app_main(void)
 {
     shell_t shell = {.view = HOME};
+#ifdef CONFIG_TINYPC_NETWORKING
+    system_clock_init();
+#endif
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
         ESP_ERROR_CHECK(rtc_gpio_deinit(BOARD_BUTTON_RIGHT));
         ESP_LOGI(TAG, "POWER_WAKE gpio=%u", BOARD_BUTTON_RIGHT);
@@ -694,18 +727,44 @@ void app_main(void)
     int64_t last_activity = esp_timer_get_time();
     for (;;) {
         uint16_t seconds = timeout_seconds[shell.timeout_index];
+        bool idle_timer = seconds != 0 && !screen_asleep && !pressed;
+        int64_t idle_limit = seconds * 1000000LL;
         TickType_t timeout = portMAX_DELAY;
-        if (seconds != 0 && !screen_asleep && !pressed) {
-            int64_t remaining = (int64_t)seconds * 1000000 - (esp_timer_get_time() - last_activity);
-            timeout = remaining > 0 ? pdMS_TO_TICKS((remaining + 999) / 1000) : 0;
+        if (idle_timer) {
+            int64_t remaining = idle_limit - (esp_timer_get_time() - last_activity);
+            timeout = remaining > 0 ? pdMS_TO_TICKS(remaining / 1000) + 1 : 0;
         }
+#ifdef CONFIG_TINYPC_NETWORKING
+        if (!screen_asleep && !shell.active_app && timeout > pdMS_TO_TICKS(1000)) {
+            timeout = pdMS_TO_TICKS(1000);
+        }
+#endif
         button_event_t event = button_events_wait(timeout);
         if (event == BUTTON_EVENT_NONE) {
-            ESP_ERROR_CHECK(display_set_sleep(true, 0));
-            screen_asleep = true;
-            ESP_LOGI(TAG, "SCREEN_SLEEP source=idle timeout=%u", seconds);
+            if (idle_timer && esp_timer_get_time() - last_activity >= idle_limit) {
+                ESP_ERROR_CHECK(display_set_sleep(true, 0));
+                screen_asleep = true;
+                ESP_LOGI(TAG, "SCREEN_SLEEP source=idle timeout=%u", seconds);
+            }
+#ifdef CONFIG_TINYPC_NETWORKING
+            else if (!screen_asleep && !shell.active_app) {
+                render_home_status(false);
+            }
+#endif
             continue;
         }
+#ifdef CONFIG_TINYPC_NETWORKING
+        if (event == BUTTON_EVENT_NETWORK_UPDATE) {
+            if (!screen_asleep) {
+                if (!shell.active_app) {
+                    render_home_status(false);
+                } else if (shell.active_app == &wifi_app) {
+                    wifi_app.draw(&shell, false);
+                }
+            }
+            continue;
+        }
+#endif
         if (event == BUTTON_EVENT_APP_UPDATE) {
             if (shell.active_app && !screen_asleep) {
                 shell.active_app->draw(&shell, false);
@@ -725,6 +784,11 @@ void app_main(void)
                 if (shell.active_app && shell.view == HOME) {
                     shell.active_app->draw(&shell, false);
                 }
+#ifdef CONFIG_TINYPC_NETWORKING
+                if (!shell.active_app) {
+                    render_home_status(false);
+                }
+#endif
             } else if (shell.view == EDITOR || (shell.active_app && shell.active_app->button_lifecycle)) {
                 route_input(&shell, event);
             }
