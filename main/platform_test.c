@@ -74,6 +74,19 @@ static void test_text(void)
     assert(strcmp(editor.text, "a한") == 0);
     assert(!text_editor_set(&editor, "\xED\xA0\x80"));
 
+    assert(text_editor_handle(&editor, BUTTON_EVENT_PRESS) == TEXT_INPUT_KEEP);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_LEFT_HOLD) == TEXT_INPUT_REDRAW);
+    assert(strcmp(editor.text, "a한") == 0);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_LEFT_EXTENDED) == TEXT_INPUT_FINISH);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_RELEASE) == TEXT_INPUT_KEEP);
+    assert(strcmp(editor.text, "a한") == 0);
+    text_editor_handle(&editor, BUTTON_EVENT_PRESS);
+    text_editor_handle(&editor, BUTTON_EVENT_LEFT_HOLD);
+    assert(strcmp(editor.text, "a한") == 0);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_RELEASE) == TEXT_INPUT_REDRAW);
+    assert(strcmp(editor.text, "a") == 0);
+    ESP_LOGI(TAG, "EDITOR_FINISH_KEEPS_TEXT_PASS");
+
     static char suggestions[URL_SUGGESTION_COUNT][TEXT_EDITOR_LIMIT + 1];
     assert(input_url_suggestions("ht", suggestions) == 2 && strcmp(suggestions[0], "https://") == 0);
     assert(input_url_suggestions("https://example", suggestions) == 3 &&

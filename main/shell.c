@@ -44,9 +44,6 @@ typedef struct {
     unsigned result_page;
     unsigned suggestion_count;
     bool masked;
-    bool can_finish_on_hold;
-    uint8_t pending_delete_size;
-    char pending_delete[4];
     setting_t setting;
     uint8_t brightness;
     uint8_t timeout_index;
@@ -209,8 +206,9 @@ static void draw_editor(const shell_t *shell)
     ESP_ERROR_CHECK(display_text(129, 74, group, TEXT, PANEL));
 
     clear_body(89, 8);
-    line(89, shell->notice ? shell->notice : "Tap L/R: choose a group", ACCENT);
-    line(99, "Hold L/R: undo / space", MUTED);
+    const char *hint = editor->delete_on_release ? "Release: delete   Keep: finish" : "Tap L/R: choose a group";
+    line(89, shell->notice ? shell->notice : hint, ACCENT);
+    line(99, "Hold L: undo   Hold R: space", MUTED);
     line(109, "Both tap: mode   Both hold: case", MUTED);
     line(119, "Hold L 1.4s at full group: finish", MUTED);
 }
@@ -412,61 +410,25 @@ static unsigned move_choice(unsigned choice, button_event_t event, unsigned coun
     return choice;
 }
 
-static void use_editor(shell_t *shell, button_event_t event)
+static app_action_t use_editor(shell_t *shell, button_event_t event)
 {
-    bool accepted = true;
-    switch (event) {
-    case BUTTON_EVENT_LEFT_TAP:
-    case BUTTON_EVENT_RIGHT_TAP:
-        accepted = text_editor_pick(&shell->editor, event == BUTTON_EVENT_RIGHT_TAP);
-        break;
-    case BUTTON_EVENT_LEFT_EXTENDED:
-        if (shell->can_finish_on_hold) {
-            // A 350 ms delete is provisional until this same press is released.
-            memcpy(shell->editor.text + shell->editor.length, shell->pending_delete, shell->pending_delete_size);
-            shell->editor.length += shell->pending_delete_size;
-            shell->editor.text[shell->editor.length] = '\0';
-            shell->pending_delete_size = 0;
-            shell->editor_choice = 0;
-            shell->view = EDITOR_MENU;
-        }
-        break;
-    case BUTTON_EVENT_LEFT_HOLD: {
-        uint16_t before = shell->editor.length;
-        char tail[sizeof(shell->pending_delete)];
-        size_t size = before < sizeof(tail) ? before : sizeof(tail);
-        memcpy(tail, shell->editor.text + before - size, size);
-        text_editor_undo(&shell->editor);
-        if (shell->can_finish_on_hold) {
-            size_t removed = before - shell->editor.length;
-            shell->pending_delete_size = removed;
-            memcpy(shell->pending_delete, tail + size - removed, removed);
-        }
-        break;
+    text_input_action_t action = text_editor_handle(&shell->editor, event);
+    if (action == TEXT_INPUT_KEEP) {
+        return APP_KEEP;
     }
-    case BUTTON_EVENT_RIGHT_HOLD:
-        accepted = text_editor_space(&shell->editor);
-        break;
-    case BUTTON_EVENT_BOTH_TAP:
-        text_editor_toggle_symbols(&shell->editor);
-        break;
-    case BUTTON_EVENT_BOTH_HOLD:
-    case BUTTON_EVENT_BOTH_EXTENDED:
-        text_editor_toggle_case(&shell->editor);
-        break;
-    case BUTTON_EVENT_PRESS:
-    case BUTTON_EVENT_RELEASE:
-    case BUTTON_EVENT_APP_UPDATE:
-    case BUTTON_EVENT_NONE:
-        break;
-    }
-    if (!accepted) {
+    if (action == TEXT_INPUT_FULL) {
         shell->notice = "Text is full";
     }
     if (!shell->masked) {
         ESP_LOGI(TAG, "EDITOR mode=%s length=%u candidates=%u", shell->editor.symbols ? "symbols" :
                  (shell->editor.uppercase ? "upper" : "lower"), shell->editor.length, shell->editor.count);
     }
+    if (action == TEXT_INPUT_FINISH) {
+        shell->editor_choice = 0;
+        shell->view = EDITOR_MENU;
+        return APP_REDRAW_PAGE;
+    }
+    return APP_REDRAW;
 }
 
 static void editor_menu_select(shell_t *shell)
@@ -515,8 +477,7 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
     case HOME:
         return APP_CLOSE;
     case EDITOR:
-        use_editor(shell, event);
-        break;
+        return use_editor(shell, event);
     case EDITOR_MENU:
         shell->editor_choice = move_choice(shell->editor_choice, event, shell->masked ? URL_SUGGESTIONS : EDITOR_ITEM_COUNT);
         if (event == BUTTON_EVENT_BOTH_TAP) {
@@ -612,8 +573,6 @@ static void close_editor(void *context)
     shell_t *shell = context;
     text_editor_start(&shell->editor);
     shell->masked = false;
-    shell->pending_delete_size = 0;
-    memset(shell->pending_delete, 0, sizeof(shell->pending_delete));
 }
 
 static void open_settings(void *context)
@@ -767,8 +726,6 @@ void app_main(void)
         if (event == BUTTON_EVENT_PRESS) {
             pressed = true;
             power_at_press = !shell.active_app;
-            shell.can_finish_on_hold = shell.view == EDITOR && text_editor_is_root(&shell.editor);
-            shell.pending_delete_size = 0;
             if (screen_asleep) {
                 uint8_t brightness = shell.view == SETTING_EDIT && shell.setting == BRIGHTNESS ? shell.preview : shell.brightness;
                 ESP_ERROR_CHECK(display_set_sleep(false, brightness));
@@ -778,15 +735,17 @@ void app_main(void)
                 if (shell.active_app && shell.view == HOME) {
                     shell.active_app->draw(&shell, false);
                 }
+            } else if (shell.view == EDITOR) {
+                route_input(&shell, event);
             }
             continue;
         }
         if (event == BUTTON_EVENT_RELEASE) {
             pressed = false;
             wake_press = false;
-            shell.can_finish_on_hold = false;
-            shell.pending_delete_size = 0;
-            memset(shell.pending_delete, 0, sizeof(shell.pending_delete));
+            if (shell.view == EDITOR) {
+                route_input(&shell, event);
+            }
             if (power_pending) {
                 ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(BOARD_BUTTON_RIGHT, 0));
                 ESP_ERROR_CHECK(display_hold_backlight_off());
@@ -817,7 +776,7 @@ void app_main(void)
             }
             continue;
         }
-        if (event == BUTTON_EVENT_LEFT_EXTENDED && (!shell.can_finish_on_hold || shell.view != EDITOR)) {
+        if (event == BUTTON_EVENT_LEFT_EXTENDED && shell.view != EDITOR) {
             continue;
         }
 

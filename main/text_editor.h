@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "button_gesture.h"
 
 enum { TEXT_EDITOR_LIMIT = 256 };
 
@@ -13,7 +14,16 @@ typedef struct {
     uint8_t count;
     bool symbols;
     bool uppercase;
+    bool can_finish_on_hold;
+    bool delete_on_release;
 } text_editor_t;
+
+typedef enum {
+    TEXT_INPUT_KEEP,
+    TEXT_INPUT_REDRAW,
+    TEXT_INPUT_FULL,
+    TEXT_INPUT_FINISH,
+} text_input_action_t;
 
 void text_editor_start(text_editor_t *editor);
 bool text_editor_set(text_editor_t *editor, const char *value);
@@ -26,3 +36,4 @@ bool text_editor_space(text_editor_t *editor);
 void text_editor_undo(text_editor_t *editor);
 void text_editor_toggle_symbols(text_editor_t *editor);
 void text_editor_toggle_case(text_editor_t *editor);
+text_input_action_t text_editor_handle(text_editor_t *editor, button_event_t event);

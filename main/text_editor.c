@@ -136,3 +136,48 @@ void text_editor_toggle_case(text_editor_t *editor)
     editor->symbols = false;
     reset_candidates(editor);
 }
+
+text_input_action_t text_editor_handle(text_editor_t *editor, button_event_t event)
+{
+    switch (event) {
+    case BUTTON_EVENT_PRESS:
+        editor->can_finish_on_hold = text_editor_is_root(editor);
+        editor->delete_on_release = false;
+        return TEXT_INPUT_KEEP;
+    case BUTTON_EVENT_LEFT_HOLD:
+        if (editor->can_finish_on_hold) {
+            editor->delete_on_release = true;
+        } else {
+            text_editor_undo(editor);
+        }
+        return TEXT_INPUT_REDRAW;
+    case BUTTON_EVENT_LEFT_EXTENDED:
+        if (editor->can_finish_on_hold) {
+            editor->delete_on_release = false;
+            editor->can_finish_on_hold = false;
+            return TEXT_INPUT_FINISH;
+        }
+        return TEXT_INPUT_KEEP;
+    case BUTTON_EVENT_RELEASE:
+        editor->can_finish_on_hold = false;
+        if (!editor->delete_on_release) {
+            return TEXT_INPUT_KEEP;
+        }
+        editor->delete_on_release = false;
+        text_editor_undo(editor);
+        return TEXT_INPUT_REDRAW;
+    case BUTTON_EVENT_LEFT_TAP:
+    case BUTTON_EVENT_RIGHT_TAP:
+        return text_editor_pick(editor, event == BUTTON_EVENT_RIGHT_TAP) ? TEXT_INPUT_REDRAW : TEXT_INPUT_FULL;
+    case BUTTON_EVENT_RIGHT_HOLD:
+        return text_editor_space(editor) ? TEXT_INPUT_REDRAW : TEXT_INPUT_FULL;
+    case BUTTON_EVENT_BOTH_TAP:
+        text_editor_toggle_symbols(editor);
+        return TEXT_INPUT_REDRAW;
+    case BUTTON_EVENT_BOTH_HOLD:
+        text_editor_toggle_case(editor);
+        return TEXT_INPUT_REDRAW;
+    default:
+        return TEXT_INPUT_KEEP;
+    }
+}
