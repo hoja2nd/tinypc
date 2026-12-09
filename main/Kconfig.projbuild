@@ -9,4 +9,14 @@ menu "TinyPC"
         depends on !TINYPC_DIAGNOSTICS && COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
         default n
 
+    config TINYPC_NETWORK_TESTS
+        bool "Enable the USB-serial Wi-Fi test fixture"
+        depends on TINYPC_PLATFORM_TESTS && TINYPC_NETWORKING
+        default n
+
+    config TINYPC_NETWORKING
+        bool "Enable Wi-Fi and network apps"
+        depends on !TINYPC_DIAGNOSTICS
+        default y if ESPTOOLPY_FLASHSIZE_16MB
+
 endmenu

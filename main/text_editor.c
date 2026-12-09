@@ -6,26 +6,45 @@
 static const char lower[] = "abcdefghijklmnopqrstuvwxyz";
 static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const char symbols[] = "0123456789.,!?@#$%&*+-=/:_";
+static const char extra[] = "\"'()<>[]{}\\^`|;~";
 
 enum { ALPHABET_SIZE = sizeof(lower) - 1 };
 _Static_assert(sizeof(lower) == sizeof(upper) && sizeof(lower) == sizeof(symbols), "same group size");
 
+static const char *alphabet(const text_editor_t *editor)
+{
+    if (editor->extra_symbols) {
+        return extra;
+    }
+    if (editor->symbols) {
+        return symbols;
+    }
+    return editor->uppercase ? upper : lower;
+}
+
 static void reset_candidates(text_editor_t *editor)
 {
     editor->first = 0;
-    editor->count = ALPHABET_SIZE;
+    editor->count = editor->extra_symbols ? sizeof(extra) - 1 : ALPHABET_SIZE;
 }
 
 void text_editor_start(text_editor_t *editor)
 {
-    *editor = (text_editor_t){0};
+    *editor = (text_editor_t){.limit = TEXT_EDITOR_LIMIT};
     reset_candidates(editor);
+}
+
+void text_editor_start_ascii(text_editor_t *editor, uint16_t limit)
+{
+    text_editor_start(editor);
+    editor->limit = limit < TEXT_EDITOR_LIMIT ? limit : TEXT_EDITOR_LIMIT;
+    editor->allow_extra_symbols = true;
 }
 
 bool text_editor_set(text_editor_t *editor, const char *value)
 {
     size_t length = strnlen(value, sizeof(editor->text));
-    if (length > TEXT_EDITOR_LIMIT) {
+    if (length > editor->limit) {
         return false;
     }
     const char *cursor = value;
@@ -65,13 +84,7 @@ void text_editor_preview(const text_editor_t *editor, bool masked, char *output,
 
 const char *text_editor_candidates(const text_editor_t *editor)
 {
-    const char *alphabet = lower;
-    if (editor->symbols) {
-        alphabet = symbols;
-    } else if (editor->uppercase) {
-        alphabet = upper;
-    }
-    return alphabet + editor->first;
+    return alphabet(editor) + editor->first;
 }
 
 uint8_t text_editor_left_count(const text_editor_t *editor)
@@ -81,13 +94,13 @@ uint8_t text_editor_left_count(const text_editor_t *editor)
 
 bool text_editor_is_root(const text_editor_t *editor)
 {
-    return editor->count == ALPHABET_SIZE;
+    return editor->count == (editor->extra_symbols ? sizeof(extra) - 1 : ALPHABET_SIZE);
 }
 
 static bool append(text_editor_t *editor, char value)
 {
     reset_candidates(editor);
-    if (editor->length == TEXT_EDITOR_LIMIT) {
+    if (editor->length >= editor->limit) {
         return false;
     }
     editor->text[editor->length++] = value;
@@ -126,7 +139,14 @@ void text_editor_undo(text_editor_t *editor)
 
 void text_editor_toggle_symbols(text_editor_t *editor)
 {
-    editor->symbols = !editor->symbols;
+    if (editor->extra_symbols) {
+        editor->extra_symbols = false;
+        editor->symbols = false;
+    } else if (editor->symbols && editor->allow_extra_symbols) {
+        editor->extra_symbols = true;
+    } else {
+        editor->symbols = !editor->symbols;
+    }
     reset_candidates(editor);
 }
 
@@ -134,6 +154,7 @@ void text_editor_toggle_case(text_editor_t *editor)
 {
     editor->uppercase = !editor->uppercase;
     editor->symbols = false;
+    editor->extra_symbols = false;
     reset_candidates(editor);
 }
 

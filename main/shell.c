@@ -22,6 +22,10 @@
 #include "quickdraw.h"
 #include "storage.h"
 #include "text_editor.h"
+#ifdef CONFIG_TINYPC_NETWORKING
+#include "wifi_app.h"
+#include "wifi_service.h"
+#endif
 
 enum {
     BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7,
@@ -57,6 +61,9 @@ typedef struct {
 static const char *TAG = "shell";
 #ifdef CONFIG_TINYPC_PLATFORM_TESTS
 void platform_test_run(uint8_t brightness);
+#endif
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+void wifi_test_start(void);
 #endif
 static const char *const view_names[] = {
     "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO",
@@ -181,36 +188,7 @@ static void draw_list(const char *const *items, unsigned count, unsigned selecte
 
 static void draw_editor(const shell_t *shell)
 {
-    const text_editor_t *editor = &shell->editor;
-    const char *mode = editor->symbols ? "123 and symbols" : (editor->uppercase ? "Uppercase" : "Lowercase");
-    clear_body(31, 8);
-    line(31, shell->masked ? "Password mode" : mode, ACCENT);
-    char current[37];
-    text_editor_preview(editor, shell->masked, current, sizeof(current) - 1);
-    size_t length = strlen(current);
-    current[length] = '_';
-    current[length + 1] = '\0';
-    const char *cursor = current;
-    ESP_ERROR_CHECK(display_utf8_line(MARGIN, 41, BODY_WIDTH, &cursor, TEXT, BG));
-
-    const char *choices = text_editor_candidates(editor);
-    int left = text_editor_left_count(editor);
-    char group[14];
-    ESP_ERROR_CHECK(display_fill(MARGIN, 60, 108, 24, PANEL));
-    ESP_ERROR_CHECK(display_fill(124, 60, 108, 24, PANEL));
-    ESP_ERROR_CHECK(display_text(13, 64, "L", ACCENT, PANEL));
-    snprintf(group, sizeof(group), "%.*s", left, choices);
-    ESP_ERROR_CHECK(display_text(13, 74, group, TEXT, PANEL));
-    ESP_ERROR_CHECK(display_text(129, 64, "R", ACCENT, PANEL));
-    snprintf(group, sizeof(group), "%.*s", editor->count - left, choices + left);
-    ESP_ERROR_CHECK(display_text(129, 74, group, TEXT, PANEL));
-
-    clear_body(89, 8);
-    const char *hint = editor->delete_on_release ? "Release: delete   Keep: finish" : "Tap L/R: choose a group";
-    line(89, shell->notice ? shell->notice : hint, ACCENT);
-    line(99, "Hold L: undo   Hold R: space", MUTED);
-    line(109, "Both tap: mode   Both hold: case", MUTED);
-    line(119, "Hold L 1.4s at full group: finish", MUTED);
+    text_editor_draw(&shell->editor, shell->masked, shell->notice);
 }
 
 enum { RESULT_LINES = 5 };
@@ -589,12 +567,15 @@ static void open_system_info(void *context)
 }
 
 // Register another app by adding its descriptor here. The shell owns one active app.
-static const app_t apps[] = {
-    {.name = "Text input", .open = open_editor, .close = close_editor, .input = dispatch_builtin, .draw = render_builtin},
-    {.name = "Settings", .open = open_settings, .input = dispatch_builtin, .draw = render_builtin},
-    {.name = "System info", .open = open_system_info, .input = dispatch_builtin, .draw = render_builtin},
-    {.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
-    {.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
+static const app_t *const apps[] = {
+    &(const app_t){.name = "Text input", .open = open_editor, .close = close_editor, .input = dispatch_builtin, .draw = render_builtin},
+    &(const app_t){.name = "Settings", .open = open_settings, .input = dispatch_builtin, .draw = render_builtin},
+    &(const app_t){.name = "System info", .open = open_system_info, .input = dispatch_builtin, .draw = render_builtin},
+    &(const app_t){.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
+    &(const app_t){.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
+#ifdef CONFIG_TINYPC_NETWORKING
+    &wifi_app,
+#endif
 };
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
 
@@ -610,7 +591,7 @@ static void render_home(const shell_t *shell, bool new_page)
     unsigned first = (shell->home_choice / MENU_ROWS) * MENU_ROWS;
     for (unsigned row = 0; row < MENU_ROWS; ++row) {
         unsigned index = first + row;
-        draw_menu_row(row, index < APP_COUNT ? apps[index].name : NULL, index == shell->home_choice);
+        draw_menu_row(row, index < APP_COUNT ? apps[index]->name : NULL, index == shell->home_choice);
     }
 }
 
@@ -629,7 +610,7 @@ static void route_input(shell_t *shell, button_event_t event)
     const app_t *app = shell->active_app;
     if (!app) {
         if (select_event(event)) {
-            shell->active_app = &apps[shell->home_choice];
+            shell->active_app = apps[shell->home_choice];
             shell->notice = NULL;
             shell->active_app->open(shell);
             shell->active_app->draw(shell, true);
@@ -639,7 +620,7 @@ static void route_input(shell_t *shell, button_event_t event)
             shell->home_choice = move_choice(shell->home_choice, event, APP_COUNT);
             if (shell->home_choice != previous) {
                 render_home(shell, false);
-                ESP_LOGI(TAG, "HOME_SELECTION %s", apps[shell->home_choice].name);
+                ESP_LOGI(TAG, "HOME_SELECTION %s", apps[shell->home_choice]->name);
             }
         }
         return;
@@ -693,6 +674,15 @@ void app_main(void)
     ESP_LOGI(TAG, "APP_REGISTRY_PASS");
 #endif
     ESP_ERROR_CHECK(button_events_start());
+#ifdef CONFIG_TINYPC_NETWORKING
+    esp_err_t wifi = wifi_service_start();
+    if (wifi != ESP_OK) {
+        ESP_LOGW(TAG, "WIFI_SERVICE_UNAVAILABLE %s", esp_err_to_name(wifi));
+    }
+#endif
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+    wifi_test_start();
+#endif
     render_home(&shell, true);
     log_view(&shell);
 
@@ -735,7 +725,7 @@ void app_main(void)
                 if (shell.active_app && shell.view == HOME) {
                     shell.active_app->draw(&shell, false);
                 }
-            } else if (shell.view == EDITOR) {
+            } else if (shell.view == EDITOR || (shell.active_app && shell.active_app->button_lifecycle)) {
                 route_input(&shell, event);
             }
             continue;
@@ -743,10 +733,13 @@ void app_main(void)
         if (event == BUTTON_EVENT_RELEASE) {
             pressed = false;
             wake_press = false;
-            if (shell.view == EDITOR) {
+            if (shell.view == EDITOR || (shell.active_app && shell.active_app->button_lifecycle)) {
                 route_input(&shell, event);
             }
             if (power_pending) {
+#ifdef CONFIG_TINYPC_NETWORKING
+                wifi_service_prepare_sleep();
+#endif
                 ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(BOARD_BUTTON_RIGHT, 0));
                 ESP_ERROR_CHECK(display_hold_backlight_off());
                 ESP_LOGI(TAG, "POWER_OFF deep sleep, wake GPIO%u", BOARD_BUTTON_RIGHT);
@@ -758,7 +751,7 @@ void app_main(void)
             continue;
         }
 
-        if (!shell.masked) {
+        if (!shell.masked && !(shell.active_app && shell.active_app->private_input)) {
             ESP_LOGI(TAG, "INPUT %s", event_names[event]);
         }
         if (!shell.active_app && event == BUTTON_EVENT_BOTH_TAP) {
@@ -776,7 +769,7 @@ void app_main(void)
             }
             continue;
         }
-        if (event == BUTTON_EVENT_LEFT_EXTENDED && shell.view != EDITOR) {
+        if (event == BUTTON_EVENT_LEFT_EXTENDED && shell.view != EDITOR && !(shell.active_app && shell.active_app->button_lifecycle)) {
             continue;
         }
 

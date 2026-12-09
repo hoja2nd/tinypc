@@ -16,4 +16,6 @@ typedef struct {
     void (*close)(void *context);
     app_action_t (*input)(void *context, button_event_t event);
     void (*draw)(void *context, bool new_page);
+    bool button_lifecycle;
+    bool private_input;
 } app_t;
