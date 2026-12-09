@@ -12,6 +12,7 @@
 #include "esp_lcd_panel_vendor.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "utf8.h"
 
 enum { STRIP_ROWS = 8, GLYPH_WIDTH = 6, BACKLIGHT_MAX_DUTY = 1023 };
 
@@ -152,6 +153,105 @@ esp_err_t display_fill(int x, int y, int width, int height, uint16_t color)
     return ESP_OK;
 }
 
+typedef struct {
+    int x;
+    int y;
+    int width;
+    int height;
+    int left;
+    int top;
+} clipped_image_t;
+
+static clipped_image_t clip_image(int x, int y, int width, int height)
+{
+    int64_t end_x = (int64_t)x + width;
+    int64_t end_y = (int64_t)y + height;
+    if (end_x <= 0 || end_y <= 0 || x >= BOARD_LCD_WIDTH || y >= BOARD_LCD_HEIGHT) {
+        return (clipped_image_t){0};
+    }
+    int visible_x = x < 0 ? 0 : x;
+    int visible_y = y < 0 ? 0 : y;
+    return (clipped_image_t){
+        .x = visible_x, .y = visible_y,
+        .width = (end_x > BOARD_LCD_WIDTH ? BOARD_LCD_WIDTH : end_x) - visible_x,
+        .height = (end_y > BOARD_LCD_HEIGHT ? BOARD_LCD_HEIGHT : end_y) - visible_y,
+        .left = visible_x - x, .top = visible_y - y,
+    };
+}
+
+static bool valid_image(int width, int height, const void *data, size_t pixel_bytes)
+{
+    return data && width > 0 && height > 0 && (size_t)width <= SIZE_MAX / (size_t)height / pixel_bytes;
+}
+
+esp_err_t display_image(int x, int y, int width, int height, const uint16_t *rgb565)
+{
+    if (!valid_image(width, height, rgb565, sizeof(*rgb565))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    clipped_image_t clip = clip_image(x, y, width, height);
+    for (int top = 0; top < clip.height; top += STRIP_ROWS) {
+        int rows = clip.height - top < STRIP_ROWS ? clip.height - top : STRIP_ROWS;
+        for (int row = 0; row < rows; ++row) {
+            const uint16_t *source = rgb565 + (size_t)(clip.top + top + row) * width + clip.left;
+            for (int col = 0; col < clip.width; ++col) {
+                pixels[row * clip.width + col] = __builtin_bswap16(source[col]);
+            }
+        }
+        ESP_RETURN_ON_ERROR(draw_strip(clip.x, clip.y + top, clip.width, rows), TAG, "image strip");
+    }
+    return ESP_OK;
+}
+
+esp_err_t display_sprite(int x, int y, int width, int height, const uint16_t *rgb565, uint16_t transparent)
+{
+    if (!valid_image(width, height, rgb565, sizeof(*rgb565))) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    clipped_image_t clip = clip_image(x, y, width, height);
+    for (int row = 0; row < clip.height; ++row) {
+        const uint16_t *source = rgb565 + (size_t)(clip.top + row) * width + clip.left;
+        int col = 0;
+        while (col < clip.width) {
+            if (source[col] == transparent) {
+                ++col;
+                continue;
+            }
+            int start = col;
+            do {
+                pixels[col - start] = __builtin_bswap16(source[col]);
+                ++col;
+            } while (col < clip.width && source[col] != transparent);
+            ESP_RETURN_ON_ERROR(draw_strip(clip.x + start, clip.y + row, col - start, 1), TAG, "sprite span");
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t display_bitmap(int x, int y, int width, int height, const uint8_t *bits,
+                         uint16_t color, uint16_t background)
+{
+    if (!valid_image(width, height, bits, 1)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    clipped_image_t clip = clip_image(x, y, width, height);
+    size_t stride = ((size_t)width + 7) / 8;
+    uint16_t ink = __builtin_bswap16(color);
+    uint16_t paper = __builtin_bswap16(background);
+    for (int top = 0; top < clip.height; top += STRIP_ROWS) {
+        int rows = clip.height - top < STRIP_ROWS ? clip.height - top : STRIP_ROWS;
+        for (int row = 0; row < rows; ++row) {
+            const uint8_t *source = bits + (size_t)(clip.top + top + row) * stride;
+            for (int col = 0; col < clip.width; ++col) {
+                int bit = clip.left + col;
+                pixels[row * clip.width + col] = source[bit / 8] & (0x80 >> (bit % 8)) ? ink : paper;
+            }
+        }
+        ESP_RETURN_ON_ERROR(draw_strip(clip.x, clip.y + top, clip.width, rows), TAG, "bitmap strip");
+    }
+    return ESP_OK;
+}
+
 // Five column glyphs with bit zero at the top. Text cells include a blank column and row.
 static const uint8_t glyphs[128][5] = {
     ['!'] = {0x00, 0x00, 0x5f, 0x00, 0x00},
@@ -271,4 +371,88 @@ esp_err_t display_text_scaled(int x, int y, const char *text, unsigned scale,
 esp_err_t display_text(int x, int y, const char *text, uint16_t color, uint16_t background)
 {
     return display_text_scaled(x, y, text, 1, color, background);
+}
+
+extern const uint8_t hangul_font[] asm("_binary_tiny_hangul_font_start");
+
+static unsigned collect_line(const char **text, int width, uint32_t *codepoints)
+{
+    unsigned count = 0;
+    int used_width = 0;
+    while (**text) {
+        const char *end = *text;
+        uint32_t codepoint = utf8_next(&end);
+        if (codepoint == '\n') {
+            *text = end;
+            break;
+        }
+        int cell_width = codepoint >= 0xAC00 && codepoint <= 0xD7A3 ? 16 : GLYPH_WIDTH;
+        if (used_width + cell_width > width) {
+            break;
+        }
+        if (codepoints) {
+            codepoints[count] = codepoint;
+        }
+        ++count;
+        used_width += cell_width;
+        *text = end;
+    }
+    return count;
+}
+
+const char *display_utf8_next_line(const char *text, int width)
+{
+    if (text && width >= 16) {
+        collect_line(&text, width, NULL);
+    }
+    return text;
+}
+
+esp_err_t display_utf8_line(int x, int y, int width, const char **text, uint16_t color, uint16_t background)
+{
+    if (!text || !*text || x < 0 || x >= BOARD_LCD_WIDTH ||
+        width < 16 || width > BOARD_LCD_WIDTH - x || y < 0 || y > BOARD_LCD_HEIGHT - 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t codepoints[BOARD_LCD_WIDTH / GLYPH_WIDTH];
+    unsigned count = collect_line(text, width, codepoints);
+
+    uint16_t ink = __builtin_bswap16(color);
+    uint16_t paper = __builtin_bswap16(background);
+    for (int top = 0; top < 16; top += STRIP_ROWS) {
+        for (int i = 0; i < width * STRIP_ROWS; ++i) {
+            pixels[i] = paper;
+        }
+        int left = 0;
+        for (unsigned index = 0; index < count; ++index) {
+            uint32_t codepoint = codepoints[index];
+            if (codepoint >= 0xAC00 && codepoint <= 0xD7A3) {
+                const uint8_t *bitmap = hangul_font + (codepoint - 0xAC00) * 32;
+                for (int row = 0; row < STRIP_ROWS; ++row) {
+                    const uint8_t *source = bitmap + (top + row) * 2;
+                    for (int col = 0; col < 16; ++col) {
+                        if (source[col / 8] & (0x80 >> (col % 8))) {
+                            pixels[row * width + left + col] = ink;
+                        }
+                    }
+                }
+                left += 16;
+            } else {
+                const uint8_t *glyph = glyphs[codepoint >= 32 && codepoint <= 126 ? codepoint : '?'];
+                for (int row = 0; row < STRIP_ROWS; ++row) {
+                    int bit = top + row - 4;
+                    if (bit >= 0 && bit < 7) {
+                        for (int col = 0; col < 5; ++col) {
+                            if (glyph[col] & (1 << bit)) {
+                                pixels[row * width + left + col] = ink;
+                            }
+                        }
+                    }
+                }
+                left += GLYPH_WIDTH;
+            }
+        }
+        ESP_RETURN_ON_ERROR(draw_strip(x, y + top, width, STRIP_ROWS), TAG, "UTF-8 line");
+    }
+    return ESP_OK;
 }

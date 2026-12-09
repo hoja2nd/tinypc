@@ -1,5 +1,8 @@
 #include "text_editor.h"
 
+#include <string.h>
+#include "utf8.h"
+
 static const char lower[] = "abcdefghijklmnopqrstuvwxyz";
 static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const char symbols[] = "0123456789.,!?@#$%&*+-=/:_";
@@ -17,6 +20,47 @@ void text_editor_start(text_editor_t *editor)
 {
     *editor = (text_editor_t){0};
     reset_candidates(editor);
+}
+
+bool text_editor_set(text_editor_t *editor, const char *value)
+{
+    size_t length = strnlen(value, sizeof(editor->text));
+    if (length > TEXT_EDITOR_LIMIT) {
+        return false;
+    }
+    const char *cursor = value;
+    while (*cursor) {
+        const char *start = cursor;
+        if (utf8_next(&cursor) == 0xFFFD && cursor == start + 1) {
+            return false;
+        }
+    }
+    memmove(editor->text, value, length + 1);
+    editor->length = length;
+    reset_candidates(editor);
+    return true;
+}
+
+void text_editor_preview(const text_editor_t *editor, bool masked, char *output, size_t capacity)
+{
+    if (capacity == 0) {
+        return;
+    }
+    if (masked) {
+        const char *cursor = editor->text;
+        size_t count = 0;
+        while (*cursor && count + 1 < capacity) {
+            utf8_next(&cursor);
+            output[count++] = '*';
+        }
+        output[count] = '\0';
+    } else {
+        const char *start = editor->text;
+        while ((size_t)(editor->text + editor->length - start) >= capacity) {
+            utf8_next(&start);
+        }
+        memcpy(output, start, editor->text + editor->length - start + 1);
+    }
 }
 
 const char *text_editor_candidates(const text_editor_t *editor)
@@ -73,7 +117,10 @@ void text_editor_undo(text_editor_t *editor)
     if (!text_editor_is_root(editor)) {
         reset_candidates(editor);
     } else if (editor->length > 0) {
-        editor->text[--editor->length] = '\0';
+        do {
+            --editor->length;
+        } while (editor->length > 0 && ((unsigned char)editor->text[editor->length] & 0xC0) == 0x80);
+        editor->text[editor->length] = '\0';
     }
 }
 

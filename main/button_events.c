@@ -7,7 +7,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-enum { QUEUE_LENGTH = 12 };
+enum { QUEUE_LENGTH = 32 };
 
 static QueueHandle_t events;
 static StaticQueue_t queue;
@@ -31,17 +31,20 @@ static void poll_buttons(void *context)
 
     for (;;) {
         uint8_t pressed = buttons_sample() ^ BUTTON_BOTH;
-        bool first_press = pressed != 0 && gesture.keys == 0;
+        uint8_t previous = gesture.keys;
         button_event_t event = button_gesture_update(&gesture, pressed, esp_timer_get_time());
-        if (first_press) {
+        if (previous == 0 && gesture.keys != 0) {
             send_event(BUTTON_EVENT_PRESS);
         }
         if (event != BUTTON_EVENT_NONE) {
             send_event(event);
-            if (gesture.keys != 0) {
-                // The sampled input went straight from one button to the other.
-                send_event(BUTTON_EVENT_PRESS);
-            }
+        }
+        if (previous != 0 && gesture.keys == 0) {
+            send_event(BUTTON_EVENT_RELEASE);
+        } else if (previous != 0 && previous != BUTTON_BOTH && gesture.keys != BUTTON_BOTH && gesture.keys != previous) {
+            // The sampled input went straight from one button to the other.
+            send_event(BUTTON_EVENT_RELEASE);
+            send_event(BUTTON_EVENT_PRESS);
         }
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(5));
     }
@@ -65,4 +68,11 @@ button_event_t button_events_wait(TickType_t timeout)
     button_event_t event = BUTTON_EVENT_NONE;
     xQueueReceive(events, &event, timeout);
     return event;
+}
+
+bool button_events_notify_app(void)
+{
+    const button_event_t update = BUTTON_EVENT_APP_UPDATE;
+    // Preserve room for a physical press and release even under a burst of app updates.
+    return uxQueueSpacesAvailable(events) > 4 && xQueueSend(events, &update, 0) == pdTRUE;
 }

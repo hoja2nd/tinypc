@@ -4,4 +4,9 @@ menu "TinyPC"
         bool "Build the board diagnostic instead of the app shell"
         default n
 
+    config TINYPC_PLATFORM_TESTS
+        bool "Run TinyPC platform regression checks at startup"
+        depends on !TINYPC_DIAGNOSTICS && COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
+        default n
+
 endmenu
