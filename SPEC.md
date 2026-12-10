@@ -132,7 +132,7 @@ IP를 받으면 ESP-IDF SNTP로 `time.cloudflare.com`에 동기화한다. 시간
 ## 8. 앱 — EasyMsg LAN 메신저
 사용자가 이미 개발한 EasyMsg(Windows/Android)와 호환되는 ESP32 네이티브 클라이언트. Flutter 앱을 그대로 실행하지 않는다.
 
-참조: https://github.com/hojathepet/easymsg/blob/main/README.md (비공개 소스 저장소. 사용자 권한으로 접근). 현재 채팅에서 README는 확인되었지만 전체 통신 구현은 검토되지 않았다. Codex는 작업 시작 시 최신 코드와 프로토콜 테스트를 다시 확인한다.
+[EasyMsg 원본](https://github.com/hojathepet/easymsg)는 사용자 권한으로 접근한다. TinyPC의 초기 LAN 검색은 EasyMsg `main`의 `7ca4719`(Windows 앱 0.4.11)에 있는 발견 규칙과 프로토콜 테스트를 참조했다. IPv4 UDP v1 발견, 같은 LAN으로의 응답 요청, UTF-8 목록을 제공한다. 발견 패킷으로 인증된 기기를 등록하지 않는다.
 
 README 확인 기준:
 - 서버 없는 같은 LAN 내 UDP 브로드캐스트 자동 탐색(UDP 45889), TCP 직접 연결(TCP 45890).
@@ -181,7 +181,7 @@ RAM: 240×135 RGB565 화면 1장 = 64,800바이트(약 63.3KiB). 가능하면 �
 | 3 | Wi-Fi 관리자 | WPA2 검색·실패·연결·재부팅 후 자동 연결·삭제·비활성화 실기 검증 |
 | 3 이후 | 인터넷 시간 동기화 | 인터넷 NTP, KST, Wi-Fi 비활성화 후 시계 실기 검증 |
 | 4 | 경량 웹브라우저 | 직접 HTTP/HTTPS, 인증서 오류 거부, UTF-8 HTML·검색 응답 추출, JPEG·PNG 축소, 과대·손상 이미지 거부와 LCD 전송 실기 검증. 검색 결과 링크와 기록 조작 시험 대기 |
-| 5 | EasyMsg | 후속 단계 |
+| 5 | EasyMsg | Windows 0.4.11 IPv4 LAN 발견과 기기 정보 실기 검증. Android, 6자리 페어링, TCP v3 인증·암호화, 메시지와 ACK는 후속 단계 |
 | 6 | 파일 탐색기 | 후속 단계 |
 | 7 | 메모장 | 후속 단계 |
 | 8 | 블루투스 오디오 | 후속 단계 |

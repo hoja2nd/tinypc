@@ -24,6 +24,7 @@
 #include "storage.h"
 #include "text_editor.h"
 #ifdef CONFIG_TINYPC_NETWORKING
+#include "easymsg_app.h"
 #include "system_clock.h"
 #include "web_app.h"
 #include "wifi_app.h"
@@ -68,6 +69,7 @@ void platform_test_run(uint8_t brightness);
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
 void wifi_test_start(void);
 void web_test_display(void);
+void easymsg_test_packets(void);
 #endif
 static const char *const view_names[] = {
     "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO",
@@ -580,6 +582,7 @@ static const app_t *const apps[] = {
 #ifdef CONFIG_TINYPC_NETWORKING
     &wifi_app,
     &web_app,
+    &easymsg_app,
 #endif
 };
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
@@ -697,6 +700,7 @@ void app_main(void)
     platform_test_run(shell.brightness);
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     web_test_display();
+    easymsg_test_packets();
 #endif
     chess_app_test();
     route_input(&shell, BUTTON_EVENT_LEFT_TAP);

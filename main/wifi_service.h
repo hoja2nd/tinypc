@@ -28,6 +28,12 @@ typedef struct {
 } wifi_network_t;
 
 typedef struct {
+    uint32_t address;
+    uint32_t netmask;
+    uint32_t gateway;
+} wifi_ipv4_t;
+
+typedef struct {
     wifi_status_t status;
     bool scanning;
     uint8_t nearby_count;
@@ -35,12 +41,14 @@ typedef struct {
     wifi_network_t nearby[WIFI_NEARBY_LIMIT];
     wifi_network_t saved[WIFI_SAVED_LIMIT];
     wifi_network_t connected;
+    wifi_ipv4_t ipv4;
     const char *notice;
 } wifi_snapshot_t;
 
 esp_err_t wifi_service_start(void);
 void wifi_service_snapshot(wifi_snapshot_t *snapshot);
 wifi_status_t wifi_service_status(void);
+bool wifi_service_local_ipv4(wifi_ipv4_t *ipv4);
 const char *wifi_service_status_label(wifi_status_t status);
 const char *wifi_service_security_label(uint8_t security);
 esp_err_t wifi_service_enable(bool enabled);

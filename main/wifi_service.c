@@ -190,6 +190,15 @@ wifi_status_t wifi_service_status(void)
     return status;
 }
 
+bool wifi_service_local_ipv4(wifi_ipv4_t *ipv4)
+{
+    portENTER_CRITICAL(&snapshot_lock);
+    *ipv4 = published.ipv4;
+    bool connected = published.status == WIFI_STATUS_CONNECTED && ipv4->address && ipv4->netmask;
+    portEXIT_CRITICAL(&snapshot_lock);
+    return connected;
+}
+
 static void load_profiles(void)
 {
     esp_err_t err = nvs_open_from_partition("tinypc_nvs", "wifi", NVS_READWRITE, &nvs);
@@ -451,6 +460,12 @@ static void disconnected(uint16_t reason)
 
 static void connected(void)
 {
+    if (!connecting && current.status != WIFI_STATUS_CONNECTED) {
+        return;
+    }
+    esp_netif_ip_info_t ip = {0};
+    esp_netif_get_ip_info(station, &ip);
+    current.ipv4 = (wifi_ipv4_t){.address = ip.ip.addr, .netmask = ip.netmask.addr, .gateway = ip.gw.addr};
     if (!connecting) {
         return;
     }
