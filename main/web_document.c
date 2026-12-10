@@ -99,11 +99,14 @@ static size_t decode_entity(const char *name, char value[4])
     return 0;
 }
 
-static void start_link(html_reader_t *reader, const char *attrs)
+static void start_link(html_reader_t *reader, const char *attrs, bool image)
 {
     web_document_t *doc = reader->document;
-    reader->link = -1;
-    if (doc->link_count == WEB_LINK_LIMIT) {
+    if (!image) {
+        reader->link = -1;
+    }
+    unsigned *count = image ? &doc->image_count : &doc->link_count;
+    if (*count == (image ? WEB_INLINE_IMAGES : WEB_LINK_LIMIT)) {
         return;
     }
     while (*attrs) {
@@ -114,7 +117,9 @@ static void start_link(html_reader_t *reader, const char *attrs)
         while (*attrs && *attrs != '=' && !isspace((unsigned char)*attrs)) {
             ++attrs;
         }
-        bool href = attrs - name == 4 && strncasecmp(name, "href", 4) == 0;
+        size_t attr_length = attrs - name;
+        bool href = image ? attr_length == 3 && strncasecmp(name, "src", 3) == 0 :
+                            attr_length == 4 && strncasecmp(name, "href", 4) == 0;
         while (isspace((unsigned char)*attrs)) {
             ++attrs;
         }
@@ -137,8 +142,12 @@ static void start_link(html_reader_t *reader, const char *attrs)
         if (!href || !size || size > WEB_URL_LIMIT || *start == '#') {
             continue;
         }
-        reader->link = doc->link_count++;
-        web_link_t *link = &doc->links[reader->link];
+        if (image && ((size >= 5 && strncasecmp(start, "data:", 5) == 0) ||
+                      (size >= 5 && strncasecmp(start, "blob:", 5) == 0))) {
+            continue;
+        }
+        unsigned index = (*count)++;
+        web_link_t *link = image ? &doc->images[index] : &doc->links[index];
         size_t target = 0;
         for (size_t i = 0; i < size; ++i) {
             if (size - i >= 5 && memcmp(start + i, "&amp;", 5) == 0) {
@@ -149,7 +158,10 @@ static void start_link(html_reader_t *reader, const char *attrs)
             }
         }
         link->href[target] = '\0';
-        reader->label_size = 0;
+        if (!image) {
+            reader->link = index;
+            reader->label_size = 0;
+        }
         return;
     }
 }
@@ -191,8 +203,10 @@ static void tag_end(html_reader_t *reader)
         if (closing) {
             reader->link = -1;
         } else if (!reader->overflow) {
-            start_link(reader, name + size);
+            start_link(reader, name + size, false);
         }
+    } else if (!reader->head && !closing && !reader->overflow && strcmp(tag, "img") == 0) {
+        start_link(reader, name + size, true);
     } else if (!reader->title && (strcmp(tag, "p") == 0 || strcmp(tag, "div") == 0 ||
                strcmp(tag, "br") == 0 || strcmp(tag, "li") == 0 || strcmp(tag, "tr") == 0 ||
                (size == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'))) {

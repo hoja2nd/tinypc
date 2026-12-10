@@ -2,8 +2,9 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include "web_image.h"
 
-enum { WEB_URL_LIMIT = 256, WEB_TITLE_LIMIT = 95, WEB_BODY_LIMIT = 4096, WEB_LINK_LIMIT = 10 };
+enum { WEB_URL_LIMIT = 256, WEB_TITLE_LIMIT = 95, WEB_BODY_LIMIT = 4096, WEB_LINK_LIMIT = 10, WEB_INLINE_IMAGES = 3 };
 
 typedef struct {
     char href[WEB_URL_LIMIT + 1];
@@ -15,7 +16,10 @@ typedef struct {
     char title[WEB_TITLE_LIMIT + 1];
     char body[WEB_BODY_LIMIT + 1];
     web_link_t links[WEB_LINK_LIMIT];
+    web_link_t images[WEB_INLINE_IMAGES];
+    web_image_t image;
     unsigned link_count;
+    unsigned image_count;
     bool clipped;
 } web_document_t;
 

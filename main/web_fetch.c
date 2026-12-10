@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include "esp_crt_bundle.h"
@@ -156,6 +157,9 @@ typedef struct {
     size_t body_bytes;
     unsigned status;
     const char *error;
+    uint8_t *encoded;
+    size_t capacity;
+    web_image_format_t format;
     bool in_value;
     bool long_value;
     bool plain;
@@ -182,7 +186,11 @@ static void store_header(response_t *response)
         size_t type = strcspn(value, "; ");
         response->plain = type == 10 && strncasecmp(value, "text/plain", type) == 0;
         bool html = type == 9 && strncasecmp(value, "text/html", type) == 0;
-        if (!html && !response->plain) {
+        if (type == 10 && strncasecmp(value, "image/jpeg", type) == 0) {
+            response->format = WEB_IMAGE_JPEG;
+        } else if (type == 9 && strncasecmp(value, "image/png", type) == 0) {
+            response->format = WEB_IMAGE_PNG;
+        } else if (!html && !response->plain) {
             response->error = "Content type unsupported";
         } else {
             const char *charset = strcasestr(value, "charset=");
@@ -240,6 +248,9 @@ static int headers_done(http_parser *parser)
         store_header(response);
     }
     response->status = parser->status_code;
+    if (response->format && parser->content_length != UINT64_MAX && parser->content_length > WEB_IMAGE_INPUT_LIMIT) {
+        response->error = "Image exceeds 32 KiB limit";
+    }
     if (response->status >= 200 && (response->status >= 300 || response->error)) {
         response->done = true;
     }
@@ -250,6 +261,31 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
 {
     response_t *response = parser->data;
     if (response->done) {
+        return 0;
+    }
+    if (response->format) {
+        size_t needed = response->body_bytes + length;
+        if (needed > WEB_IMAGE_INPUT_LIMIT) {
+            response->error = "Image exceeds 32 KiB limit";
+            response->done = true;
+            return 0;
+        }
+        if (needed > response->capacity) {
+            size_t capacity = response->capacity ? response->capacity : CHUNK;
+            while (capacity < needed) {
+                capacity *= 2;
+            }
+            uint8_t *encoded = realloc(response->encoded, capacity);
+            if (!encoded) {
+                response->error = "Out of memory for image download";
+                response->done = true;
+                return 0;
+            }
+            response->encoded = encoded;
+            response->capacity = capacity;
+        }
+        memcpy(response->encoded + response->body_bytes, bytes, length);
+        response->body_bytes = needed;
         return 0;
     }
     size_t amount = RECEIVE_LIMIT - response->body_bytes;
@@ -274,6 +310,7 @@ static int complete(http_parser *parser)
         response->field_size = 0;
         response->error = NULL;
         response->plain = false;
+        response->format = WEB_IMAGE_NONE;
     }
     return 0;
 }
@@ -308,7 +345,8 @@ static const char *request(response_t *response, const char *address, int64_t de
     const char *origin = host + strcspn(host, "/?");
     char message[WEB_URL_LIMIT + 170];
     int length = snprintf(message, sizeof(message), "GET %s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: TinyPC/1\r\n"
-                          "Accept: text/html, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                          "Accept: text/html, text/plain, image/jpeg, image/png\r\n"
+                          "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
                           *origin == '/' ? "" : "/", origin, (int)(origin - host), host);
     if (length < 0 || (size_t)length >= sizeof(message)) {
         return "Address too long";
@@ -411,12 +449,17 @@ bool web_fetch(web_document_t *document, const char *address, const atomic_bool 
         return false;
     }
     int64_t deadline = esp_timer_get_time() + REQUEST_MS * 1000LL;
+    free(document->image.pixels);
     memset(document, 0, sizeof(*document));
     strcpy(document->address, address);
     for (unsigned attempt = 0; attempt <= REDIRECT_LIMIT; ++attempt) {
         response_t response = {0};
         html_reader_init(&response.html, document);
         const char *failure = request(&response, document->address, deadline, cancelled);
+        if (!failure && response.format && response.status >= 200 && response.status < 300) {
+            failure = web_image_decode(&document->image, response.format, response.encoded, response.body_bytes, cancelled);
+        }
+        free(response.encoded);
         if (failure) {
             snprintf(error, 64, "%s", failure);
             return false;

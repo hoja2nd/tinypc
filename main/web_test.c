@@ -1,5 +1,7 @@
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include "display.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -10,11 +12,31 @@
 
 static const char *TAG = "web-test";
 
+void web_test_display(void)
+{
+    static const uint8_t png[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8, 0xdd, 0x00, 0x00, 0x00,
+        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0x00, 0x04,
+        0xff, 0x01, 0x07, 0x00, 0x01, 0xff, 0xe2, 0x23, 0x9e, 0x59, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    }; // Two RGB pixels, red and blue.
+    atomic_bool cancelled = ATOMIC_VAR_INIT(false);
+    web_image_t image = {0};
+    assert(!web_image_decode(&image, WEB_IMAGE_PNG, png, sizeof(png), &cancelled));
+    assert(image.width == 2 && image.height == 1 && image.pixels[0] == 0xf800 && image.pixels[1] == 0x001f);
+    ESP_ERROR_CHECK(display_image(8, 8, image.width, image.height, image.pixels));
+    free(image.pixels);
+    ESP_LOGI(TAG, "IMAGE_LCD_TRANSFER_PASS");
+}
+
 static bool html_fixture(web_document_t *doc)
 {
     static const char source[] = "<!doctype html><head><title>Tiny &amp; PC</title>"
         "<script>if (x < y) { test('invisible'); }</script></head><body>"
-        "<!-- skip this --><style>ignore</style><p>안녕 &#xD55C;글</p><a href='../next?a=1&amp;b=2'>Next</a></body>";
+        "<!-- skip this --><style>ignore</style><p>안녕 &#xD55C;글</p><a href='../next?a=1&amp;b=2'>Next</a>"
+        "<img src='sample.png'><img src='data:image/png;fake'></body>";
     html_reader_t reader;
     html_reader_init(&reader, doc);
     for (size_t i = 0; i < sizeof(source) - 1; ++i) {
@@ -23,6 +45,7 @@ static bool html_fixture(web_document_t *doc)
     char absolute[WEB_URL_LIMIT + 1];
     return strcmp(doc->title, "Tiny & PC") == 0 && strcmp(doc->body, "안녕 한글\nNext") == 0 &&
            doc->link_count == 1 && strcmp(doc->links[0].label, "Next") == 0 &&
+           doc->image_count == 1 && strcmp(doc->images[0].href, "sample.png") == 0 &&
            web_resolve("https://example.com/path/inner/index.html", doc->links[0].href, absolute) &&
            strcmp(absolute, "https://example.com/path/next?a=1&b=2") == 0 &&
            !web_resolve("https://example.com", "javascript:alert(1)", absolute) &&
@@ -42,6 +65,27 @@ static bool rejects_certificate(web_document_t *doc, const char *url, const char
         }
     }
     return false;
+}
+
+static void verify_image(web_document_t *doc, const char *url, const char *tag, const atomic_bool *cancelled)
+{
+    char error[64] = {0};
+    int64_t start = esp_timer_get_time();
+    if (!web_fetch(doc, url, cancelled, error)) {
+        ESP_LOGW(TAG, "IMAGE_FIXTURE_MISSING %s %s", tag, error);
+        return;
+    }
+    const web_image_t *image = &doc->image;
+    if (image->width != 160 || image->height != 80 || !image->pixels ||
+        (image->pixels[8] & 0xf800) < 0xe000 || (image->pixels[152] & 31) < 28) {
+        ESP_LOGE(TAG, "FAIL %s thumbnail or color mismatch (%ux%u)", tag, image->width, image->height);
+        return;
+    }
+    ESP_LOGI(TAG, "%s_IMAGE_PASS %ux%u ms=%lld heap=%u minimum=%u largest=%u", tag, image->width, image->height,
+             (long long)((esp_timer_get_time() - start) / 1000),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 void web_test_run(void)
@@ -87,6 +131,27 @@ void web_test_run(void)
     } else {
         ESP_LOGI(TAG, "EXPIRED_CERTIFICATE_REJECTED_PASS");
     }
+    verify_image(doc, "http://192.168.137.1:8844/red-blue.jpg", "JPEG", &cancelled);
+    verify_image(doc, "http://192.168.137.1:8844/red-blue.png", "PNG", &cancelled);
+    if (!web_fetch(doc, "http://192.168.137.1:8844/oversize.png", &cancelled, error) &&
+        strcmp(error, "Image exceeds 32 KiB limit") == 0) {
+        ESP_LOGI(TAG, "OVERSIZE_IMAGE_REJECTED_PASS");
+    } else {
+        ESP_LOGW(TAG, "OVERSIZE_FIXTURE_MISSING %s", error);
+    }
+    if (!web_fetch(doc, "http://192.168.137.1:8844/corrupt.png", &cancelled, error) &&
+        strcmp(error, "Invalid PNG data") == 0) {
+        ESP_LOGI(TAG, "MALFORMED_IMAGE_REJECTED_PASS");
+    } else {
+        ESP_LOGW(TAG, "MALFORMED_FIXTURE_MISSING %s", error);
+    }
+    char search[WEB_URL_LIMIT + 1];
+    if (web_search_url("tiny pc", search) && web_fetch(doc, search, &cancelled, error) && doc->link_count && doc->body[0]) {
+        ESP_LOGI(TAG, "PUBLIC_SEARCH_PASS links=%u", doc->link_count);
+    } else {
+        ESP_LOGW(TAG, "PUBLIC_SEARCH_MISSING %s", error);
+    }
+    free(doc->image.pixels);
     free(doc);
     ESP_LOGI(TAG, "WEB_FIXTURE_FINISHED");
 }

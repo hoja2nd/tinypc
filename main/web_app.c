@@ -54,6 +54,14 @@ static fetch_job_t *running;
 static fetch_job_t *finished;
 static portMUX_TYPE job_lock = portMUX_INITIALIZER_UNLOCKED;
 
+static void release_job(fetch_job_t *job)
+{
+    if (job) {
+        free(job->document.image.pixels);
+        free(job);
+    }
+}
+
 static void read_list(urls_t *list, const char *name)
 {
     size_t bytes;
@@ -121,7 +129,7 @@ static void fetch_task(void *context)
     }
     portEXIT_CRITICAL(&job_lock);
     if (cancelled) {
-        free(job);
+        release_job(job);
     } else {
         while (!button_events_notify_app()) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -139,7 +147,7 @@ static void cancel_fetch(void)
     fetch_job_t *discard = finished;
     finished = NULL;
     portEXIT_CRITICAL(&job_lock);
-    free(discard);
+    release_job(discard);
 }
 
 static void begin(const char *address, navigation_t action)
@@ -166,7 +174,7 @@ static void begin(const char *address, navigation_t action)
         portENTER_CRITICAL(&job_lock);
         running = NULL;
         portEXIT_CRITICAL(&job_lock);
-        free(job);
+        release_job(job);
         strcpy(browser->notice, "Out of memory");
         return;
     }
@@ -185,7 +193,7 @@ static void receive_page(void)
     if (!job->loaded) {
         view(MENU);
         strcpy(browser->notice, job->error);
-        free(job);
+        release_job(job);
         return;
     }
     if (job->action == BACK_PAGE && browser->back.count) {
@@ -193,7 +201,7 @@ static void receive_page(void)
     } else if (job->action == NEW_PAGE && browser->current && strcmp(browser->current->document.address, job->document.address)) {
         push(&browser->back, browser->current->document.address, false);
     }
-    free(browser->current);
+    release_job(browser->current);
     browser->current = job;
     browser->offset = 0;
     view(PAGE);
@@ -218,7 +226,7 @@ static void close_browser(void *context)
 {
     cancel_fetch();
     if (browser) {
-        free(browser->current);
+        release_job(browser->current);
         free(browser);
         browser = NULL;
     }
@@ -233,7 +241,8 @@ static unsigned rows(void)
 {
     switch (browser->view) {
     case MENU: return ITEMS;
-    case LINKS: return browser->current ? browser->current->document.link_count : 0;
+    case LINKS:
+        return browser->current ? browser->current->document.link_count + browser->current->document.image_count : 0;
     case HISTORY: return browser->history.count;
     case FAVORITES: return browser->favorites.count;
     default: return 0;
@@ -243,7 +252,15 @@ static unsigned rows(void)
 static const char *item(unsigned index)
 {
     if (browser->view == LINKS) {
-        const web_link_t *link = &browser->current->document.links[index];
+        const web_document_t *doc = &browser->current->document;
+        if (index >= doc->link_count) {
+            static char label[WEB_URL_LIMIT + 8];
+            const char *url = doc->images[index - doc->link_count].href;
+            const char *file = strrchr(url, '/');
+            snprintf(label, sizeof(label), "Image %s", file && file[1] ? file + 1 : url);
+            return label;
+        }
+        const web_link_t *link = &doc->links[index];
         return link->label[0] ? link->label : link->href;
     }
     if (browser->view == HISTORY || browser->view == FAVORITES) {
@@ -272,6 +289,8 @@ static void draw(void *context, bool new_page)
     const char *title = titles[mode];
     if (mode == PAGE && browser->current->document.title[0]) {
         title = browser->current->document.title;
+    } else if (mode == PAGE && browser->current->document.image.pixels) {
+        title = "Image";
     }
     line(4, title, TEXT, PANEL);
     const char *footer = "L/R: move  Hold: select  Both: back";
@@ -284,14 +303,22 @@ static void draw(void *context, bool new_page)
         footer = "Both: cancel";
     } else if (mode == PAGE) {
         const web_document_t *document = &browser->current->document;
-        const char *text = document->body + browser->offset;
-        if (!*text) {
-            line(34, "No readable text", MUTED, BG);
+        const web_image_t *image = &document->image;
+        if (image->pixels) {
+            int x = (BOARD_LCD_WIDTH - image->width) / 2;
+            int y = 24 + (WEB_IMAGE_HEIGHT - image->height) / 2;
+            ESP_ERROR_CHECK(display_image(x, y, image->width, image->height, image->pixels));
+            footer = "Both: menu";
+        } else {
+            const char *text = document->body + browser->offset;
+            if (!*text) {
+                line(34, "No readable text", MUTED, BG);
+            }
+            for (unsigned row = 0; row < PAGE_ROWS && *text; ++row) {
+                ESP_ERROR_CHECK(display_utf8_line(8, 26 + row * 16, WIDTH, &text, TEXT, BG));
+            }
+            footer = document->clipped ? "Limited text  Both: menu" : "L/R: scroll  Hold: links  Both: menu";
         }
-        for (unsigned row = 0; row < PAGE_ROWS && *text; ++row) {
-            ESP_ERROR_CHECK(display_utf8_line(8, 26 + row * 16, WIDTH, &text, TEXT, BG));
-        }
-        footer = document->clipped ? "Limited text  Both: menu" : "L/R: scroll  Hold: links  Both: menu";
     } else {
         unsigned count = rows();
         unsigned start = (browser->selected / MENU_ROWS) * MENU_ROWS;
@@ -338,7 +365,9 @@ static void choose(void)
     if (browser->view == LINKS) {
         const web_document_t *document = &browser->current->document;
         char address[WEB_URL_LIMIT + 1];
-        if (web_resolve(document->address, document->links[selection].href, address)) {
+        const char *href = selection < document->link_count ? document->links[selection].href :
+                           document->images[selection - document->link_count].href;
+        if (web_resolve(document->address, href, address)) {
             begin(address, NEW_PAGE);
         } else {
             strcpy(browser->notice, "Link type unsupported");
@@ -450,6 +479,9 @@ static app_action_t input(void *context, button_event_t event)
         return APP_KEEP;
     }
     if (mode == PAGE) {
+        if (browser->current->document.image.pixels) {
+            return APP_KEEP;
+        }
         if (move) {
             scroll(event == BUTTON_EVENT_LEFT_TAP);
         } else {

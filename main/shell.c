@@ -67,6 +67,7 @@ void platform_test_run(uint8_t brightness);
 #endif
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
 void wifi_test_start(void);
+void web_test_display(void);
 #endif
 static const char *const view_names[] = {
     "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO",
@@ -694,6 +695,9 @@ void app_main(void)
     ESP_ERROR_CHECK(display_set_brightness(shell.brightness));
 #ifdef CONFIG_TINYPC_PLATFORM_TESTS
     platform_test_run(shell.brightness);
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+    web_test_display();
+#endif
     chess_app_test();
     route_input(&shell, BUTTON_EVENT_LEFT_TAP);
     assert(shell.home_choice == 1);
