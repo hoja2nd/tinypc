@@ -12,6 +12,28 @@
 
 static const char *TAG = "web-test";
 
+void web_test_reading(void)
+{
+    web_document_t *doc = calloc(1, sizeof(*doc));
+    html_reader_t *reader = calloc(1, sizeof(*reader));
+    assert(doc && reader);
+    html_reader_init(reader, doc);
+    const char start[] = "<body><header>Header</header><p>Outer</p><main><nav>Menu</nav>"
+                         "<article><h1>본문</h1><p>내용";
+    html_reader_read(reader, start, sizeof(start) - 1, false);
+    for (unsigned i = 0; i < 600; ++i) {
+        html_reader_read(reader, " twelve bytes", sizeof(" twelve bytes") - 1, false);
+    }
+    const char end[] = "</p><p>마지막</p></article></main><footer>Footer</footer></body>";
+    html_reader_read(reader, end, sizeof(end) - 1, false);
+    assert(strlen(doc->body) > 4096 && strstr(doc->body, "본문\n내용") && strstr(doc->body, "마지막"));
+    assert(!strstr(doc->body, "Outer") && !strstr(doc->body, "Menu") && !strstr(doc->body, "Footer"));
+    assert(!doc->clipped);
+    free(reader);
+    free(doc);
+    ESP_LOGI(TAG, "READING_BODY_AND_LONG_TEXT_PASS");
+}
+
 void web_test_display(void)
 {
     static const uint8_t png[] = {

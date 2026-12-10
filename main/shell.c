@@ -75,6 +75,9 @@ void quickdraw_rank_test(void);
 void wifi_test_start(void);
 void web_test_display(void);
 void easymsg_test_packets(void);
+void web_catalog_test(void);
+void web_test_reading(void);
+void web_app_test_menu(void);
 #endif
 static const char *const view_names[] = {
     "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO", "CONTROLS",
@@ -269,8 +272,8 @@ static const char *const controls[][6] = {
     {"Settings", "Tap left/right  Adjust", "Hold either  Save", "Tap both  Cancel edit", "Hold both  Return home", NULL},
     {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
     {"Quickdraw", "Tap left/right  Change tab", "Hold either  Start duel", "Left button  Fire", "Both buttons  Back", NULL},
-    {"Web", "Tap left/right  Scroll", "Hold either  Links / open", "Tap both  Back", NULL, NULL},
-    {"EasyMsg", "Hold either  Open device", "Compare the six digits", "Tap then hold Codes match", "Hold left 1.4 s  Queue text", "Tap both  Back"},
+    {"Web", "Search  Address or words", "Hold left 1.4 s  Finish", "Hold either  Page actions", "Tap left/right  Turn page", "Tap both  Back"},
+    {"EasyMsg", "Tap left in chat  Type", "Tap right  Older message", "Hold right  Newer message", "Hold both in chat  Retry", "Tap both  Back"},
 };
 enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
 
@@ -737,6 +740,9 @@ void app_main(void)
     quickdraw_rank_test();
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     web_test_display();
+    web_test_reading();
+    web_catalog_test();
+    web_app_test_menu();
     easymsg_test_packets();
 #endif
     chess_app_test();

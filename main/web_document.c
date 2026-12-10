@@ -9,6 +9,12 @@
 
 enum { CAPTURE_NONE, CAPTURE_TITLE, CAPTURE_SNIPPET };
 
+static bool body_visible(const html_reader_t *reader)
+{
+    return !reader->head && !reader->suppress[0] && !reader->chrome_depth &&
+           (!reader->primary[0] || reader->primary_depth);
+}
+
 static void append(char *text, size_t *length, size_t limit, const char *bytes, size_t count)
 {
     if (count <= limit - *length) {
@@ -34,7 +40,7 @@ static void text_bytes(html_reader_t *reader, const char *bytes, size_t size)
     web_document_t *doc = reader->document;
     if (reader->title) {
         append(doc->title, &reader->title_size, WEB_TITLE_LIMIT, bytes, size);
-    } else if (!reader->head && !reader->suppress[0]) {
+    } else if (body_visible(reader)) {
         if (size > WEB_BODY_LIMIT - reader->body_size) {
             doc->clipped = true;
         }
@@ -311,6 +317,26 @@ static void tag_end(html_reader_t *reader)
         }
     } else if (reader->search) {
         search_tag(reader, tag, name + size, closing);
+    } else if (reader->chrome_depth) {
+        if (!strcmp(tag, reader->chrome)) {
+            reader->chrome_depth += closing ? -1 : 1;
+        }
+    } else if (!closing && (!strcmp(tag, "nav") || !strcmp(tag, "form") || !strcmp(tag, "select") ||
+               (!reader->primary_depth && (!strcmp(tag, "header") || !strcmp(tag, "footer") || !strcmp(tag, "aside"))))) {
+        strcpy(reader->chrome, tag);
+        reader->chrome_depth = 1;
+    } else if (!strcmp(tag, "main") || !strcmp(tag, "article")) {
+        if (!reader->primary[0] && !closing) {
+            strcpy(reader->primary, tag);
+            reader->primary_depth = 1;
+            reader->body_size = 0;
+            reader->document->body[0] = '\0';
+            reader->document->clipped = false;
+            reader->document->link_count = reader->document->image_count = 0;
+            reader->link = -1;
+        } else if (reader->primary_depth && !strcmp(reader->primary, tag)) {
+            reader->primary_depth += closing ? -1 : 1;
+        }
     } else if (strcmp(tag, "head") == 0) {
         reader->head = !closing;
     } else if (strcmp(tag, "body") == 0 && !closing) {
@@ -318,13 +344,13 @@ static void tag_end(html_reader_t *reader)
         reader->title = false;
     } else if (strcmp(tag, "title") == 0) {
         reader->title = !closing;
-    } else if (!reader->head && strcmp(tag, "a") == 0) {
+    } else if (body_visible(reader) && strcmp(tag, "a") == 0) {
         if (closing) {
             reader->link = -1;
         } else if (!reader->overflow) {
             start_link(reader, name + size, false);
         }
-    } else if (!reader->head && !closing && !reader->overflow && strcmp(tag, "img") == 0) {
+    } else if (body_visible(reader) && !closing && !reader->overflow && strcmp(tag, "img") == 0) {
         start_link(reader, name + size, true);
     } else if (!reader->title && (strcmp(tag, "p") == 0 || strcmp(tag, "div") == 0 ||
                strcmp(tag, "br") == 0 || strcmp(tag, "li") == 0 || strcmp(tag, "tr") == 0 ||

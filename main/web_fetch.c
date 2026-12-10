@@ -13,6 +13,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "http_parser.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "mbedtls/x509.h"
 #include "system_clock.h"
 #include "wifi_service.h"
@@ -36,7 +38,18 @@ static bool parse_url(const char *url, struct http_parser_url *parts)
         return false;
     }
     const char *host = url + parts->field_data[UF_HOST].off;
-    for (size_t index = 0; index < parts->field_data[UF_HOST].len; ++index) {
+    size_t host_length = parts->field_data[UF_HOST].len;
+    if (host > url && host[-1] == '[') {
+        char literal[INET6_ADDRSTRLEN];
+        struct in6_addr ipv6;
+        if (host_length >= sizeof(literal)) {
+            return false;
+        }
+        memcpy(literal, host, host_length);
+        literal[host_length] = '\0';
+        return inet_pton(AF_INET6, literal, &ipv6) == 1;
+    }
+    for (size_t index = 0; index < host_length; ++index) {
         if (!(isalnum((unsigned char)host[index]) || host[index] == '.' || host[index] == '-')) {
             return false;
         }
@@ -382,7 +395,7 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
     if (response->html.search) {
         response->done = amount < length || response->html.search->blocked ||
                          response->html.search->count == WEB_SEARCH_LIMIT;
-    } else if (amount < length || response->html.document->clipped) {
+    } else if (amount < length) {
         response->html.document->clipped = true;
         response->done = true;
     }
@@ -431,19 +444,21 @@ static const char *request(response_t *response, const char *address, int64_t de
     }
     const char *host = address + parts.field_data[UF_HOST].off;
     int host_size = parts.field_data[UF_HOST].len;
+    bool ipv6 = host[-1] == '[';
+    const char *authority = ipv6 ? host - 1 : host;
     unsigned port = parts.port ? parts.port : secure ? 443 : 80;
-    const char *origin = host + strcspn(host, "/?");
+    const char *origin = authority + strcspn(authority, "/?");
     char message[WEB_URL_LIMIT + 170];
     int length = snprintf(message, sizeof(message), "GET %s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: TinyPC/1\r\n"
                           "Accept: text/html, text/plain, image/jpeg, image/png\r\n"
                           "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                          *origin == '/' ? "" : "/", origin, (int)(origin - host), host);
+                          *origin == '/' ? "" : "/", origin, (int)(origin - authority), authority);
     if (length < 0 || (size_t)length >= sizeof(message)) {
         return "Address too long";
     }
     esp_tls_cfg_t cfg = {
         .crt_bundle_attach = secure ? esp_crt_bundle_attach : NULL,
-        .addr_family = ESP_TLS_AF_INET,
+        .addr_family = ipv6 ? ESP_TLS_AF_INET6 : ESP_TLS_AF_INET,
         .is_plain_tcp = !secure,
         .non_block = true,
         .timeout_ms = CONNECT_MS,

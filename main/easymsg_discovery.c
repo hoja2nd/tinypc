@@ -137,13 +137,16 @@ static bool parse_peer(const cJSON *object, easymsg_peer_t *peer)
     return true;
 }
 
-static bool decode(const char *data, size_t size, easymsg_peer_t *peer)
+static bool decode(const char *data, size_t size, easymsg_peer_t *peer, bool *reply)
 {
     if (!size || size > UDP_MAX || !bounded_json(data, size)) {
         return false;
     }
     cJSON *object = cJSON_ParseWithLengthOpts(data, size + 1, NULL, true);
     bool valid = parse_peer(object, peer);
+    if (reply) {
+        *reply = valid && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(object, "replyRequested"));
+    }
     cJSON_Delete(object);
     return valid;
 }
@@ -313,6 +316,12 @@ static void discovery_task(void *context)
             if (same_lan(network.gateway, network.address, network.netmask)) {
                 send_beacon(fd, network.gateway, id, public_key, true);
             }
+            easymsg_peer_t paired;
+            for (unsigned index = 0; easymsg_service_trusted(index, &paired); ++index) {
+                if (paired.address != network.gateway && same_lan(paired.address, network.address, network.netmask)) {
+                    send_beacon(fd, paired.address, id, public_key, true);
+                }
+            }
             next_announcement = now + BEACON_PERIOD_S * 1000000LL;
         }
         char packet[UDP_MAX + 1];
@@ -323,8 +332,12 @@ static void discovery_task(void *context)
             same_lan(source.sin_addr.s_addr, network.address, network.netmask)) {
             packet[length] = '\0';
             easymsg_peer_t peer = {.address = source.sin_addr.s_addr};
-            if (decode(packet, length, &peer) && strcmp(peer.id, id) != 0) {
+            bool reply = false;
+            if (decode(packet, length, &peer, &reply) && strcmp(peer.id, id) != 0) {
                 update_peer(&peer);
+                if (reply && id[0]) {
+                    send_beacon(fd, peer.address, id, public_key, false);
+                }
             } else if (strstr(packet, "\"pair_request\"")) {
                 easymsg_service_pair_packet(packet, length, source.sin_addr.s_addr);
             }
@@ -395,12 +408,12 @@ void easymsg_test_packets(void)
     static const char fixture[] = "{\"type\":\"beacon\",\"app\":\"easymsg\",\"v\":1,\"deviceId\":\"fixture_1\","
         "\"name\":\"시험 PC\",\"port\":45890,\"publicKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}";
     easymsg_peer_t peer = {0};
-    assert(decode(fixture, sizeof(fixture) - 1, &peer));
+    assert(decode(fixture, sizeof(fixture) - 1, &peer, NULL));
     assert(strcmp(peer.id, "fixture_1") == 0 && strcmp(peer.name, "시험 PC") == 0 && peer.public_key[31] == 31);
     char invalid[sizeof(fixture)];
     memcpy(invalid, fixture, sizeof(invalid));
     strstr(invalid, "45890")[4] = '1';
-    assert(!decode(invalid, sizeof(invalid) - 1, &peer));
+    assert(!decode(invalid, sizeof(invalid) - 1, &peer, NULL));
     assert(!bounded_json("[[[[[[{}]]]]]]", sizeof("[[[[[[{}]]]]]]") - 1));
     assert(same_lan(lwip_htonl(0xc0a80102), lwip_htonl(0xc0a80103), lwip_htonl(0xffffff00)));
     assert(!same_lan(lwip_htonl(0xc0a80002), lwip_htonl(0xc0a80103), lwip_htonl(0xffffff00)));

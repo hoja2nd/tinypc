@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include "web_image.h"
 
-enum { WEB_URL_LIMIT = 256, WEB_TITLE_LIMIT = 95, WEB_BODY_LIMIT = 4096, WEB_LINK_LIMIT = 10, WEB_INLINE_IMAGES = 3 };
+enum { WEB_URL_LIMIT = 256, WEB_TITLE_LIMIT = 95, WEB_BODY_LIMIT = 12288, WEB_LINK_LIMIT = 10, WEB_INLINE_IMAGES = 3 };
 enum { WEB_SEARCH_LIMIT = 8, WEB_SNIPPET_LIMIT = 221 };
 
 typedef struct {
@@ -48,6 +48,8 @@ typedef struct {
     char tag[WEB_URL_LIMIT * 3 + 160];
     char entity[14];
     char suppress[9];
+    char chrome[9];
+    char primary[9];
     char quote;
     unsigned comment_dashes;
     bool markup;
@@ -57,6 +59,8 @@ typedef struct {
     bool title;
     bool in_form;
     bool in_select;
+    unsigned chrome_depth;
+    unsigned primary_depth;
     uint8_t capture;
 } html_reader_t;
 

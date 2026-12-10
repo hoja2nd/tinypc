@@ -51,6 +51,15 @@ typedef struct {
 } pair_packet_t;
 
 typedef struct {
+    easymsg_wire_t *wire;
+    bool outbound;
+    int64_t last_read;
+    int64_t next_ping;
+    char awaiting[65];
+    int64_t ack_deadline;
+} connection_t;
+
+typedef struct {
     atomic_bool stop;
     easymsg_snapshot_t view;
     trust_t trust;
@@ -70,11 +79,9 @@ typedef struct {
     int64_t pair_deadline;
     int listener;
     wifi_ipv4_t network;
-    easymsg_wire_t *wire;
-    int64_t last_read;
-    int64_t next_ping;
-    char awaiting[65];
-    int64_t ack_deadline;
+    connection_t links[EASYMSG_CONNECTION_LIMIT];
+    int64_t next_probe;
+    unsigned probe_index;
 } service_t;
 
 static const char *TAG = "easymsg";
@@ -107,11 +114,13 @@ static bool valid_peer(const easymsg_peer_t *peer)
 
 static void publish(service_t *service, const char *notice)
 {
-    const easymsg_peer_t *peer = easymsg_wire_peer(service->wire);
     portENTER_CRITICAL(&guard);
     service->view.notice = notice;
     service->view.trusted = service->trust.count;
-    strcpy(service->view.connected, peer ? peer->id : "");
+    for (unsigned i = 0; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+        const easymsg_peer_t *peer = easymsg_wire_peer(service->links[i].wire);
+        strcpy(service->view.connected[i], peer ? peer->id : "");
+    }
     portEXIT_CRITICAL(&guard);
     button_events_notify_app();
 }
@@ -317,11 +326,26 @@ static void approve(service_t *service)
     ESP_LOGI(TAG, "PAIR_APPROVED_SAVED");
 }
 
-static void drop_wire(service_t *service, const char *notice)
+static connection_t *connection_for(service_t *service, const char *id)
 {
-    easymsg_wire_close(service->wire);
-    service->wire = NULL;
-    service->awaiting[0] = '\0';
+    for (unsigned i = 0; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+        const easymsg_peer_t *peer = easymsg_wire_peer(service->links[i].wire);
+        if (id ? peer && !strcmp(peer->id, id) : !peer) {
+            return &service->links[i];
+        }
+    }
+    return NULL;
+}
+
+static void close_wire(connection_t *link)
+{
+    easymsg_wire_close(link->wire);
+    *link = (connection_t){0};
+}
+
+static void drop_wire(service_t *service, connection_t *link, const char *notice)
+{
+    close_wire(link);
     publish(service, notice);
 }
 
@@ -378,25 +402,47 @@ static int dial(service_t *service, uint32_t address)
     return -1;
 }
 
-static bool authenticate(service_t *service, int fd, const char *expected_id)
+static connection_t *authenticate(service_t *service, int fd, const char *expected_id, bool replace)
 {
     easymsg_wire_t *wire = easymsg_wire_open(fd, &service->stop);
     if (!wire || !easymsg_wire_authenticate(wire, service->local_id, service->local_public, expected_id, trusted_lookup)) {
         easymsg_wire_close(wire);
         ESP_LOGI(TAG, "TCP_AUTH_REJECTED");
-        return false;
+        return NULL;
     }
-    easymsg_wire_close(service->wire);
-    service->wire = wire;
-    service->awaiting[0] = '\0';
-    service->last_read = esp_timer_get_time();
-    service->next_ping = service->last_read + HEARTBEAT_US;
+    const char *id = easymsg_wire_peer(wire)->id;
+    connection_t *link = connection_for(service, id);
+    int64_t now = esp_timer_get_time();
+    bool outbound = expected_id != NULL;
+    bool prefer_outbound = strcmp(service->local_id, id) < 0;
+    if (link && now - link->last_read < PEER_TIMEOUT_US &&
+        (link->outbound == prefer_outbound || outbound != prefer_outbound)) {
+        easymsg_wire_close(wire);
+        return link;
+    }
+    if (!link) {
+        link = connection_for(service, NULL);
+    }
+    if (!link && replace) {
+        link = &service->links[0];
+        for (unsigned i = 1; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+            if (service->links[i].last_read < link->last_read) {
+                link = &service->links[i];
+            }
+        }
+    }
+    if (!link) {
+        easymsg_wire_close(wire);
+        return NULL;
+    }
+    close_wire(link);
+    *link = (connection_t){.wire = wire, .outbound = outbound, .last_read = now, .next_ping = now + HEARTBEAT_US};
     publish(service, "Connected");
     unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     ESP_LOGI(TAG, "TCP_V3_MUTUAL_AUTH_PASS heap=%u minimum=%u largest=%u",
              (unsigned)heap_caps_get_free_size(caps), (unsigned)heap_caps_get_minimum_free_size(caps),
              (unsigned)heap_caps_get_largest_free_block(caps));
-    return true;
+    return link;
 }
 
 static void accept_connection(service_t *service)
@@ -407,30 +453,49 @@ static void accept_connection(service_t *service)
     if (fd < 0) {
         return;
     }
-    if (service->wire || !service->storage_ok || !service->local_id[0] || size != sizeof(source) ||
+    if (!service->storage_ok || !service->local_id[0] || size != sizeof(source) ||
         !same_lan(&service->network, source.sin_addr.s_addr)) {
         close(fd);
         return;
     }
-    authenticate(service, fd, NULL);
+    authenticate(service, fd, NULL, false);
 }
 
-static bool connect_peer(service_t *service, const easymsg_peer_t *peer)
+static bool known_route(const easymsg_peer_t *peer, easymsg_peer_t *nearby)
 {
-    if (service->wire && !strcmp(easymsg_wire_peer(service->wire)->id, peer->id)) {
-        return true;
+    for (unsigned index = 0; easymsg_discovery_peer(index, nearby); ++index) {
+        if (!strcmp(peer->id, nearby->id) && !memcmp(peer->public_key, nearby->public_key, sizeof(peer->public_key))) {
+            return true;
+        }
     }
+    return false;
+}
+
+static connection_t *connect_peer(service_t *service, const easymsg_peer_t *peer, bool interactive)
+{
+    connection_t *link = connection_for(service, peer->id);
+    if (link) {
+        return link;
+    }
+    easymsg_peer_t nearby;
+    bool found = known_route(peer, &nearby);
     if (!service->storage_ok || !service->local_id[0] || trust_index(service, peer->id) < 0) {
-        publish(service, "Device unavailable");
-        return false;
+        if (interactive) {
+            publish(service, "Device unavailable");
+        }
+        return NULL;
     }
-    publish(service, "Connecting...");
-    int fd = dial(service, peer->address);
-    if (fd < 0 || !authenticate(service, fd, peer->id)) {
+    if (interactive) {
+        publish(service, "Connecting...");
+    }
+    int fd = dial(service, found ? nearby.address : peer->address);
+    if (fd >= 0) {
+        link = authenticate(service, fd, peer->id, interactive);
+    }
+    if (!link && interactive) {
         publish(service, fd < 0 ? "Device offline" : "Authentication failed");
-        return false;
     }
-    return true;
+    return link;
 }
 
 static int locate_outgoing(const service_t *service, const char *peer, const char *id)
@@ -445,7 +510,7 @@ static int locate_outgoing(const service_t *service, const char *peer, const cha
     return -1;
 }
 
-static bool send_type(service_t *service, const char *type, const char *id, const char *text)
+static bool send_type(connection_t *link, const char *type, const char *id, const char *text)
 {
     cJSON *message = cJSON_CreateObject();
     bool ok = message && cJSON_AddStringToObject(message, "type", type) &&
@@ -461,7 +526,7 @@ static bool send_type(service_t *service, const char *type, const char *id, cons
         }
     }
     if (ok) {
-        ok = easymsg_wire_send(service->wire, message);
+        ok = easymsg_wire_send(link->wire, message);
     }
     cJSON_Delete(message);
     return ok;
@@ -506,20 +571,21 @@ static void send_message(service_t *service, const easymsg_peer_t *peer, const c
             return;
         }
     }
-    if (service->awaiting[0]) {
+    connection_t *link = connect_peer(service, peer, true);
+    if (!link) {
+        return;
+    }
+    if (link->awaiting[0]) {
         publish(service, "Waiting for prior receipt");
         return;
     }
-    if (!connect_peer(service, peer)) {
+    if (!send_type(link, "text", item.id, item.text)) {
+        drop_wire(service, link, "Send failed; retry message");
         return;
     }
-    if (!send_type(service, "text", item.id, item.text)) {
-        drop_wire(service, "Send failed; retry message");
-        return;
-    }
-    if (easymsg_wire_acks(service->wire)) {
-        strcpy(service->awaiting, item.id);
-        service->ack_deadline = esp_timer_get_time() + 6000000;
+    if (easymsg_wire_acks(link->wire)) {
+        strcpy(link->awaiting, item.id);
+        link->ack_deadline = esp_timer_get_time() + 6000000;
         publish(service, "Waiting for delivery");
     } else {
         item.delivery = EASYMSG_SENT_UNCONFIRMED;
@@ -554,21 +620,21 @@ static bool remember(service_t *service, const char *peer, const char *id, bool 
     return true;
 }
 
-static bool receive_message(service_t *service, const cJSON *payload)
+static bool receive_message(service_t *service, connection_t *link, const cJSON *payload)
 {
     const char *type = easymsg_json_string(payload, "type"), *id = easymsg_json_string(payload, "id");
-    const char *peer = easymsg_wire_peer(service->wire)->id;
+    const char *peer = easymsg_wire_peer(link->wire)->id;
     if (!type) {
         return false;
     }
     if (!strcmp(type, "ping") || !strcmp(type, "pong")) {
-        return easymsg_wire_heartbeat(service->wire) && (strcmp(type, "ping") || send_type(service, "pong", NULL, NULL));
+        return easymsg_wire_heartbeat(link->wire) && (strcmp(type, "ping") || send_type(link, "pong", NULL, NULL));
     }
     if (!easymsg_valid_id(id)) {
         return false;
     }
     if (!strcmp(type, "received")) {
-        if (!easymsg_wire_acks(service->wire)) {
+        if (!easymsg_wire_acks(link->wire)) {
             return false;
         }
         int slot = locate_outgoing(service, peer, id);
@@ -576,8 +642,8 @@ static bool receive_message(service_t *service, const cJSON *payload)
             easymsg_message_t item = service->messages[slot];
             item.delivery = EASYMSG_DELIVERED;
             store_message(service, slot, &item);
-            if (!strcmp(service->awaiting, id)) {
-                service->awaiting[0] = '\0';
+            if (!strcmp(link->awaiting, id)) {
+                link->awaiting[0] = '\0';
             }
             publish(service, "Delivered");
             ESP_LOGI(TAG, "TEXT_ACK_PASS");
@@ -608,7 +674,37 @@ static bool receive_message(service_t *service, const cJSON *payload)
     } else {
         ESP_LOGI(TAG, "DUPLICATE_SUPPRESSED");
     }
-    return !easymsg_wire_acks(service->wire) || send_type(service, "received", id, NULL);
+    return !easymsg_wire_acks(link->wire) || send_type(link, "received", id, NULL);
+}
+
+static void remove_peer(service_t *service, const char *id)
+{
+    int index = trust_index(service, id);
+    if (index < 0) {
+        return;
+    }
+    trust_t updated = service->trust;
+    --updated.count;
+    memmove(updated.peers + index, updated.peers + index + 1,
+            (updated.count - index) * sizeof(updated.peers[0]));
+    memset(updated.peers + updated.count, 0, sizeof(updated.peers[0]));
+    if (storage_replace(TRUST_FILE, &updated, sizeof(updated)) != ESP_OK) {
+        publish(service, "Could not delete device");
+        return;
+    }
+    connection_t *link = connection_for(service, id);
+    if (link) {
+        close_wire(link);
+    }
+    portENTER_CRITICAL(&guard);
+    service->trust = updated;
+    for (unsigned i = 0; i < EASYMSG_HISTORY_LIMIT; ++i) {
+        if (!strcmp(service->messages[i].peer, id)) {
+            memset(&service->messages[i], 0, sizeof(service->messages[i]));
+        }
+    }
+    portEXIT_CRITICAL(&guard);
+    publish(service, "Device deleted");
 }
 
 static void run_command(service_t *service, const command_t *command)
@@ -627,12 +723,61 @@ static void run_command(service_t *service, const command_t *command)
         publish(service, "Pairing cancelled");
         break;
     case EASYMSG_CONNECT:
-        connect_peer(service, &command->peer);
+        connect_peer(service, &command->peer, true);
         break;
     case EASYMSG_SEND:
     case EASYMSG_RETRY:
         send_message(service, &command->peer, command->type == EASYMSG_SEND ? command->text : NULL);
         break;
+    case EASYMSG_REMOVE:
+        remove_peer(service, command->peer.id);
+        break;
+    }
+}
+
+static void reconnect_known(service_t *service, int64_t now)
+{
+    if (now < service->next_probe || !service->trust.count || !connection_for(service, NULL) || !service->local_id[0]) {
+        return;
+    }
+    service->next_probe = now + 5000000;
+    for (unsigned i = 0; i < service->trust.count; ++i) {
+        service->probe_index %= service->trust.count;
+        const easymsg_peer_t *candidate = &service->trust.peers[service->probe_index++];
+        easymsg_peer_t route;
+        if (!connection_for(service, candidate->id) && known_route(candidate, &route)) {
+            connect_peer(service, &route, false);
+            break;
+        }
+    }
+}
+
+static void poll_connection(service_t *service, connection_t *link)
+{
+    if (!link->wire) {
+        return;
+    }
+    cJSON *payload = NULL;
+    int available = easymsg_wire_poll(link->wire, &payload);
+    int64_t now = esp_timer_get_time();
+    if (available == 1) {
+        link->last_read = now;
+        if (!receive_message(service, link, payload)) {
+            drop_wire(service, link, "Unsupported or invalid message");
+        }
+        cJSON_Delete(payload);
+    } else if (available < 0) {
+        drop_wire(service, link, "Disconnected");
+    } else if (easymsg_wire_heartbeat(link->wire) && now >= link->next_ping) {
+        if (now - link->last_read >= PEER_TIMEOUT_US || !send_type(link, "ping", NULL, NULL)) {
+            drop_wire(service, link, "Disconnected");
+        } else {
+            link->next_ping = now + HEARTBEAT_US;
+        }
+    }
+    if (link->awaiting[0] && now >= link->ack_deadline) {
+        link->awaiting[0] = '\0';
+        publish(service, "No receipt; retry message");
     }
 }
 
@@ -650,7 +795,11 @@ static void run(void *context)
                 service->listener = -1;
             }
             forget_offer(service);
-            drop_wire(service, online ? NULL : "Wi-Fi disconnected");
+            for (unsigned i = 0; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+                close_wire(&service->links[i]);
+            }
+            service->next_probe = 0;
+            publish(service, online ? NULL : "Wi-Fi disconnected");
             service->network = network;
         }
         if (online && !service->local_id[0]) {
@@ -690,32 +839,16 @@ static void run(void *context)
         }
         if (service->listener >= 0) {
             accept_connection(service);
+            reconnect_known(service, now);
         }
-        if (service->wire) {
-            cJSON *payload = NULL;
-            int available = easymsg_wire_poll(service->wire, &payload);
-            if (available == 1) {
-                service->last_read = esp_timer_get_time();
-                if (!receive_message(service, payload)) {
-                    drop_wire(service, "Unsupported or invalid message");
-                }
-                cJSON_Delete(payload);
-            } else if (available < 0) {
-                drop_wire(service, "Disconnected");
-            } else if (easymsg_wire_heartbeat(service->wire) && now >= service->next_ping) {
-                if (now - service->last_read >= PEER_TIMEOUT_US || !send_type(service, "ping", NULL, NULL)) {
-                    drop_wire(service, "Disconnected");
-                }
-                service->next_ping = now + HEARTBEAT_US;
-            }
-            if (service->awaiting[0] && now >= service->ack_deadline) {
-                service->awaiting[0] = '\0';
-                publish(service, "No receipt; retry message");
-            }
+        for (unsigned i = 0; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+            poll_connection(service, &service->links[i]);
         }
-        vTaskDelay(pdMS_TO_TICKS(service->wire ? 5 : 60));
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
-    easymsg_wire_close(service->wire);
+    for (unsigned i = 0; i < EASYMSG_CONNECTION_LIMIT; ++i) {
+        close_wire(&service->links[i]);
+    }
     if (service->listener >= 0) {
         close(service->listener);
     }
