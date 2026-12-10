@@ -1,0 +1,472 @@
+#include "web_app.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "board.h"
+#include "button_events.h"
+#include "display.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "storage.h"
+#include "text_editor.h"
+#include "web_fetch.h"
+
+enum { BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7, ACCENT = 0x6ef5 };
+enum { WIDTH = BOARD_LCD_WIDTH - 16, LIST_LIMIT = 6, MENU_ROWS = 4, PAGE_ROWS = 5 };
+typedef enum { MENU, ADDRESS, SEARCH, LOADING, PAGE, LINKS, HISTORY, FAVORITES } view_t;
+typedef enum { NEW_PAGE, BACK_PAGE, CURRENT_PAGE } navigation_t;
+typedef enum { OPEN_URL, FIND_ON_WEB, READ, GO_BACK, RELOAD, SHOW_LINKS, SHOW_HISTORY, SHOW_FAVORITES, TOGGLE_FAVORITE, ITEMS } item_t;
+
+typedef struct {
+    unsigned count;
+    char urls[LIST_LIMIT][WEB_URL_LIMIT + 1];
+} urls_t;
+
+typedef struct {
+    char address[WEB_URL_LIMIT + 1];
+    char error[64];
+    atomic_bool cancelled;
+    navigation_t action;
+    bool loaded;
+    web_document_t document;
+} fetch_job_t;
+
+typedef struct {
+    urls_t history;
+    urls_t favorites;
+    urls_t back;
+    fetch_job_t *current;
+    text_editor_t editor;
+    view_t view;
+    unsigned selected;
+    size_t offset;
+    char notice[64];
+} browser_t;
+
+static const char *const history_name = "web-history.v1";
+static const char *const favorites_name = "web-favorites.v1";
+static browser_t *browser;
+static fetch_job_t *running;
+static fetch_job_t *finished;
+static portMUX_TYPE job_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void read_list(urls_t *list, const char *name)
+{
+    size_t bytes;
+    if (storage_read(name, list, sizeof(*list), &bytes) != ESP_OK || bytes != sizeof(*list) || list->count > LIST_LIMIT) {
+        *list = (urls_t){0};
+        return;
+    }
+    for (unsigned index = 0; index < list->count; ++index) {
+        if (!memchr(list->urls[index], '\0', sizeof(list->urls[index]))) {
+            list->count = 0;
+            return;
+        }
+    }
+}
+
+static int url_index(const urls_t *list, const char *url)
+{
+    for (unsigned index = 0; index < list->count; ++index) {
+        if (strcmp(list->urls[index], url) == 0) {
+            return (int)index;
+        }
+    }
+    return -1;
+}
+
+static void push(urls_t *list, const char *url, bool unique)
+{
+    int current = unique ? url_index(list, url) : -1;
+    unsigned shift = current >= 0 ? (unsigned)current : list->count < LIST_LIMIT ? list->count : LIST_LIMIT - 1;
+    memmove(list->urls + 1, list->urls, shift * sizeof(list->urls[0]));
+    strcpy(list->urls[0], url);
+    if (current < 0 && list->count < LIST_LIMIT) {
+        ++list->count;
+    }
+}
+
+static void remove_url(urls_t *list, unsigned index)
+{
+    --list->count;
+    memmove(list->urls + index, list->urls + index + 1, (list->count - index) * sizeof(list->urls[0]));
+    memset(list->urls[list->count], 0, sizeof(list->urls[0]));
+}
+
+static void view(view_t next)
+{
+    browser->view = next;
+    browser->selected = 0;
+    browser->notice[0] = '\0';
+}
+
+static void fetch_task(void *context)
+{
+    fetch_job_t *job = context;
+    int64_t start = esp_timer_get_time();
+    job->loaded = web_fetch(&job->document, job->address, &job->cancelled, job->error);
+    unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    ESP_LOGI("web", "FETCH ok=%d ms=%lld heap=%u minimum=%u largest=%u", job->loaded,
+             (long long)((esp_timer_get_time() - start) / 1000), (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
+    portENTER_CRITICAL(&job_lock);
+    bool cancelled = atomic_load(&job->cancelled);
+    running = NULL;
+    if (!cancelled) {
+        finished = job;
+    }
+    portEXIT_CRITICAL(&job_lock);
+    if (cancelled) {
+        free(job);
+    } else {
+        while (!button_events_notify_app()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void cancel_fetch(void)
+{
+    portENTER_CRITICAL(&job_lock);
+    if (running) {
+        atomic_store(&running->cancelled, true);
+    }
+    fetch_job_t *discard = finished;
+    finished = NULL;
+    portEXIT_CRITICAL(&job_lock);
+    free(discard);
+}
+
+static void begin(const char *address, navigation_t action)
+{
+    portENTER_CRITICAL(&job_lock);
+    bool busy = running || finished;
+    portEXIT_CRITICAL(&job_lock);
+    if (busy) {
+        strcpy(browser->notice, "Previous request is closing");
+        return;
+    }
+    fetch_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        strcpy(browser->notice, "Out of memory");
+        return;
+    }
+    strcpy(job->address, address);
+    atomic_init(&job->cancelled, false);
+    job->action = action;
+    portENTER_CRITICAL(&job_lock);
+    running = job;
+    portEXIT_CRITICAL(&job_lock);
+    if (xTaskCreate(fetch_task, "web-fetch", 8192, job, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+        portENTER_CRITICAL(&job_lock);
+        running = NULL;
+        portEXIT_CRITICAL(&job_lock);
+        free(job);
+        strcpy(browser->notice, "Out of memory");
+        return;
+    }
+    view(LOADING);
+}
+
+static void receive_page(void)
+{
+    portENTER_CRITICAL(&job_lock);
+    fetch_job_t *job = finished;
+    finished = NULL;
+    portEXIT_CRITICAL(&job_lock);
+    if (!job) {
+        return;
+    }
+    if (!job->loaded) {
+        view(MENU);
+        strcpy(browser->notice, job->error);
+        free(job);
+        return;
+    }
+    if (job->action == BACK_PAGE && browser->back.count) {
+        remove_url(&browser->back, 0);
+    } else if (job->action == NEW_PAGE && browser->current && strcmp(browser->current->document.address, job->document.address)) {
+        push(&browser->back, browser->current->document.address, false);
+    }
+    free(browser->current);
+    browser->current = job;
+    browser->offset = 0;
+    view(PAGE);
+    if (!browser->history.count || strcmp(browser->history.urls[0], job->document.address) != 0) {
+        push(&browser->history, job->document.address, true);
+        if (storage_replace(history_name, &browser->history, sizeof(browser->history)) != ESP_OK) {
+            strcpy(browser->notice, "History could not be saved");
+        }
+    }
+}
+
+static void open_browser(void *context)
+{
+    browser = calloc(1, sizeof(*browser));
+    if (browser) {
+        read_list(&browser->history, history_name);
+        read_list(&browser->favorites, favorites_name);
+    }
+}
+
+static void close_browser(void *context)
+{
+    cancel_fetch();
+    if (browser) {
+        free(browser->current);
+        free(browser);
+        browser = NULL;
+    }
+}
+
+static void line(int y, const char *text, uint16_t color, uint16_t background)
+{
+    ESP_ERROR_CHECK(display_utf8_line(8, y, WIDTH, &text, color, background));
+}
+
+static unsigned rows(void)
+{
+    switch (browser->view) {
+    case MENU: return ITEMS;
+    case LINKS: return browser->current ? browser->current->document.link_count : 0;
+    case HISTORY: return browser->history.count;
+    case FAVORITES: return browser->favorites.count;
+    default: return 0;
+    }
+}
+
+static const char *item(unsigned index)
+{
+    if (browser->view == LINKS) {
+        const web_link_t *link = &browser->current->document.links[index];
+        return link->label[0] ? link->label : link->href;
+    }
+    if (browser->view == HISTORY || browser->view == FAVORITES) {
+        return browser->view == HISTORY ? browser->history.urls[index] : browser->favorites.urls[index];
+    }
+    static const char *const menu[] = {"Open URL", "Search", "Read current page", "Previous page", "Reload",
+                                      "Page links", "History", "Favorites", "Add favorite"};
+    if (index == TOGGLE_FAVORITE && browser->current && url_index(&browser->favorites, browser->current->document.address) >= 0) {
+        return "Remove favorite";
+    }
+    return menu[index];
+}
+
+static void draw(void *context, bool new_page)
+{
+    ESP_ERROR_CHECK(display_fill(0, 0, BOARD_LCD_WIDTH, 24, PANEL));
+    ESP_ERROR_CHECK(display_fill(0, 24, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 24, BG));
+    if (!browser) {
+        line(4, "Web", TEXT, PANEL);
+        line(35, "Out of memory", ACCENT, BG);
+        return;
+    }
+    receive_page();
+    static const char *const titles[] = {"Web", "Open URL", "Search", "Loading", "Page", "Page links", "History", "Favorites"};
+    view_t mode = browser->view;
+    const char *title = titles[mode];
+    if (mode == PAGE && browser->current->document.title[0]) {
+        title = browser->current->document.title;
+    }
+    line(4, title, TEXT, PANEL);
+    const char *footer = "L/R: move  Hold: select  Both: back";
+    if (mode == ADDRESS || mode == SEARCH) {
+        text_editor_draw(&browser->editor, false, browser->notice[0] ? browser->notice : NULL);
+        return;
+    }
+    if (mode == LOADING) {
+        line(45, "Waiting for response...", TEXT, BG);
+        footer = "Both: cancel";
+    } else if (mode == PAGE) {
+        const web_document_t *document = &browser->current->document;
+        const char *text = document->body + browser->offset;
+        if (!*text) {
+            line(34, "No readable text", MUTED, BG);
+        }
+        for (unsigned row = 0; row < PAGE_ROWS && *text; ++row) {
+            ESP_ERROR_CHECK(display_utf8_line(8, 26 + row * 16, WIDTH, &text, TEXT, BG));
+        }
+        footer = document->clipped ? "Limited text  Both: menu" : "L/R: scroll  Hold: links  Both: menu";
+    } else {
+        unsigned count = rows();
+        unsigned start = (browser->selected / MENU_ROWS) * MENU_ROWS;
+        if (!count) {
+            line(36, "No entries", MUTED, BG);
+        }
+        for (unsigned i = 0; i < MENU_ROWS && start + i < count; ++i) {
+            uint16_t fill = start + i == browser->selected ? SELECTED : PANEL;
+            ESP_ERROR_CHECK(display_fill(8, 25 + i * 20, WIDTH, 19, fill));
+            line(26 + i * 20, item(start + i), TEXT, fill);
+        }
+    }
+    if (browser->notice[0]) {
+        line(104, browser->notice, ACCENT, BG);
+    }
+    ESP_ERROR_CHECK(display_text(8, 124, footer, MUTED, BG));
+}
+
+static void favorite(void)
+{
+    const char *address = browser->current->document.address;
+    int index = url_index(&browser->favorites, address);
+    if (index < 0 && browser->favorites.count == LIST_LIMIT) {
+        strcpy(browser->notice, "Favorites is full");
+        return;
+    }
+    urls_t updated = browser->favorites;
+    if (index >= 0) {
+        remove_url(&updated, (unsigned)index);
+    } else {
+        push(&updated, address, true);
+    }
+    if (storage_replace(favorites_name, &updated, sizeof(updated)) == ESP_OK) {
+        browser->favorites = updated;
+        strcpy(browser->notice, index >= 0 ? "Favorite removed" : "Favorite saved");
+    } else {
+        strcpy(browser->notice, "Favorites could not be saved");
+    }
+}
+
+static void choose(void)
+{
+    unsigned selection = browser->selected;
+    if (browser->view == LINKS) {
+        const web_document_t *document = &browser->current->document;
+        char address[WEB_URL_LIMIT + 1];
+        if (web_resolve(document->address, document->links[selection].href, address)) {
+            begin(address, NEW_PAGE);
+        } else {
+            strcpy(browser->notice, "Link type unsupported");
+        }
+        return;
+    }
+    if (browser->view == HISTORY || browser->view == FAVORITES) {
+        const urls_t *list = browser->view == HISTORY ? &browser->history : &browser->favorites;
+        begin(list->urls[selection], NEW_PAGE);
+        return;
+    }
+    switch ((item_t)selection) {
+    case OPEN_URL:
+    case FIND_ON_WEB:
+        text_editor_start_ascii(&browser->editor, TEXT_EDITOR_LIMIT);
+        view(selection == OPEN_URL ? ADDRESS : SEARCH);
+        break;
+    case GO_BACK:
+        if (browser->back.count) {
+            begin(browser->back.urls[0], BACK_PAGE);
+        } else {
+            strcpy(browser->notice, "No previous page");
+        }
+        break;
+    case SHOW_HISTORY:
+        view(HISTORY);
+        break;
+    case SHOW_FAVORITES:
+        view(FAVORITES);
+        break;
+    default:
+        if (!browser->current) {
+            strcpy(browser->notice, "Open a page first");
+        } else if (selection == RELOAD) {
+            begin(browser->current->document.address, CURRENT_PAGE);
+        } else if (selection == TOGGLE_FAVORITE) {
+            favorite();
+        } else {
+            view(selection == READ ? PAGE : LINKS);
+        }
+        break;
+    }
+}
+
+static app_action_t edit(button_event_t event)
+{
+    if (event == BUTTON_EVENT_BOTH_HOLD) {
+        view(MENU);
+        return APP_REDRAW_PAGE;
+    }
+    text_input_action_t result = text_editor_handle(&browser->editor, event);
+    if (result == TEXT_INPUT_FINISH) {
+        char address[WEB_URL_LIMIT + 1];
+        bool valid = browser->view == ADDRESS ? web_resolve(NULL, browser->editor.text, address) :
+                     web_search_url(browser->editor.text, address);
+        if (valid) {
+            begin(address, NEW_PAGE);
+        } else {
+            strcpy(browser->notice, "Check the URL or search text");
+        }
+    }
+    return result == TEXT_INPUT_KEEP ? APP_KEEP : APP_REDRAW;
+}
+
+static void scroll(bool down)
+{
+    const char *body = browser->current->document.body;
+    const char *current = body + browser->offset;
+    if (down) {
+        const char *next = display_utf8_next_line(current, WIDTH);
+        if (*next) {
+            browser->offset = next - body;
+        }
+        return;
+    }
+    for (const char *start = body; start < current;) {
+        const char *next = display_utf8_next_line(start, WIDTH);
+        if (next >= current || next <= start) {
+            browser->offset = start - body;
+            break;
+        }
+        start = next;
+    }
+}
+
+static app_action_t input(void *context, button_event_t event)
+{
+    bool back = event == BUTTON_EVENT_BOTH_TAP || event == BUTTON_EVENT_BOTH_HOLD;
+    bool select = event == BUTTON_EVENT_LEFT_HOLD || event == BUTTON_EVENT_RIGHT_HOLD;
+    bool move = event == BUTTON_EVENT_LEFT_TAP || event == BUTTON_EVENT_RIGHT_TAP;
+    if (!browser) {
+        return back ? APP_CLOSE : APP_KEEP;
+    }
+    view_t mode = browser->view;
+    if (mode == ADDRESS || mode == SEARCH) {
+        return edit(event);
+    }
+    if (back) {
+        if (mode == MENU) {
+            return APP_CLOSE;
+        }
+        if (mode == LOADING) {
+            cancel_fetch();
+        }
+        view(mode == LINKS ? PAGE : MENU);
+        return APP_REDRAW_PAGE;
+    }
+    if (mode == LOADING || (!move && !select)) {
+        return APP_KEEP;
+    }
+    if (mode == PAGE) {
+        if (move) {
+            scroll(event == BUTTON_EVENT_LEFT_TAP);
+        } else {
+            view(LINKS);
+        }
+    } else {
+        unsigned count = rows();
+        if (!count) {
+            return APP_KEEP;
+        }
+        if (move) {
+            browser->selected = (browser->selected + (event == BUTTON_EVENT_LEFT_TAP ? 1 : count - 1)) % count;
+        } else {
+            choose();
+        }
+    }
+    return APP_REDRAW;
+}
+
+const app_t web_app = {.name = "Web", .open = open_browser, .close = close_browser, .input = input, .draw = draw, .button_lifecycle = true};

@@ -1,0 +1,43 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+
+enum { WEB_URL_LIMIT = 256, WEB_TITLE_LIMIT = 95, WEB_BODY_LIMIT = 4096, WEB_LINK_LIMIT = 10 };
+
+typedef struct {
+    char href[WEB_URL_LIMIT + 1];
+    char label[65];
+} web_link_t;
+
+typedef struct {
+    char address[WEB_URL_LIMIT + 1];
+    char title[WEB_TITLE_LIMIT + 1];
+    char body[WEB_BODY_LIMIT + 1];
+    web_link_t links[WEB_LINK_LIMIT];
+    unsigned link_count;
+    bool clipped;
+} web_document_t;
+
+typedef struct {
+    web_document_t *document;
+    size_t body_size;
+    size_t title_size;
+    size_t label_size;
+    size_t tag_size;
+    size_t entity_size;
+    int link;
+    char tag[WEB_URL_LIMIT + 80];
+    char entity[14];
+    char suppress[9];
+    char quote;
+    unsigned comment_dashes;
+    bool markup;
+    bool comment;
+    bool overflow;
+    bool head;
+    bool title;
+} html_reader_t;
+
+void html_reader_init(html_reader_t *reader, web_document_t *document);
+void html_reader_read(html_reader_t *reader, const char *bytes, size_t size, bool plain);

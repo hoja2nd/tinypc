@@ -11,6 +11,8 @@
 static const char *TAG = "wifi-test";
 static const char *const prefix = "TinyPC-Test-";
 
+void web_test_run(void);
+
 static bool read_line(char *buffer, size_t capacity)
 {
     size_t length = 0;
@@ -149,7 +151,9 @@ static void fixture(void *context)
             }
         } else if (snapshot.saved_count == 0 && snapshot.status == WIFI_STATUS_OFF &&
                    strncmp(input, prefix, strlen(prefix)) == 0 && read_line(password, sizeof(password))) {
-            if (!exercise(&snapshot, input, password)) {
+            if (exercise(&snapshot, input, password)) {
+                web_test_run();
+            } else {
                 wifi_service_enable(false);
             }
         } else {
@@ -166,7 +170,7 @@ static void fixture(void *context)
 
 void wifi_test_start(void)
 {
-    if (xTaskCreate(fixture, "wifi-fixture", 3072, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(fixture, "wifi-fixture", 8192, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
         ESP_LOGE(TAG, "FAIL fixture task unavailable");
     }
 }

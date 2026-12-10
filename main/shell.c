@@ -25,6 +25,7 @@
 #include "text_editor.h"
 #ifdef CONFIG_TINYPC_NETWORKING
 #include "system_clock.h"
+#include "web_app.h"
 #include "wifi_app.h"
 #include "wifi_service.h"
 #endif
@@ -577,6 +578,7 @@ static const app_t *const apps[] = {
     &(const app_t){.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
 #ifdef CONFIG_TINYPC_NETWORKING
     &wifi_app,
+    &web_app,
 #endif
 };
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
