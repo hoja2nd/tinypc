@@ -269,7 +269,8 @@ static const char *const controls[][6] = {
     {"Settings", "Tap left/right  Adjust", "Hold either  Save", "Tap both  Cancel edit", "Hold both  Return home", NULL},
     {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
     {"Quickdraw", "Tap left/right  Change tab", "Hold either  Start duel", "Left button  Fire", "Both buttons  Back", NULL},
-    {"Web and EasyMsg", "Web: tap left/right to scroll", "Web: hold either for links", "EasyMsg: hold for info", "Both buttons  Back", NULL},
+    {"Web", "Tap left/right  Scroll", "Hold either  Links / open", "Tap both  Back", NULL, NULL},
+    {"EasyMsg", "Hold either  Open device", "Compare the six digits", "Tap then hold Codes match", "Hold left 1.4 s  Queue text", "Tap both  Back"},
 };
 enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
 

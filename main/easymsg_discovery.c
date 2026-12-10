@@ -7,6 +7,7 @@
 #include "button_events.h"
 #include "cJSON.h"
 #include "easymsg_identity.h"
+#include "easymsg_service.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -324,6 +325,8 @@ static void discovery_task(void *context)
             easymsg_peer_t peer = {.address = source.sin_addr.s_addr};
             if (decode(packet, length, &peer) && strcmp(peer.id, id) != 0) {
                 update_peer(&peer);
+            } else if (strstr(packet, "\"pair_request\"")) {
+                easymsg_service_pair_packet(packet, length, source.sin_addr.s_addr);
             }
         } else if (length < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             close(fd);
