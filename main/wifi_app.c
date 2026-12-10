@@ -5,14 +5,15 @@
 #include "board.h"
 #include "display.h"
 #include "text_editor.h"
+#include "ui.h"
 #include "wifi_service.h"
 
-enum { BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7, ACCENT = 0x6ef5 };
-enum { MARGIN = 8, BODY_WIDTH = BOARD_LCD_WIDTH - 2 * MARGIN, ROWS = 3, MENU_COUNT = 4 };
+enum { MARGIN = UI_MARGIN, BODY_WIDTH = BOARD_LCD_WIDTH - 2 * MARGIN, NETWORK_ROWS = 3, MENU_COUNT = 4 };
 typedef enum { MENU, NEARBY, SAVED, NETWORK, PASSWORD, PASSWORD_CONFIRM, FORGET_CONFIRM } page_t;
 
 static page_t page;
 static page_t origin;
+static page_t drawn_page;
 static unsigned selection;
 static wifi_network_t network;
 static wifi_snapshot_t snapshot;
@@ -59,13 +60,7 @@ static void report(esp_err_t result)
 
 static void line(int y, const char *value, uint16_t color)
 {
-    ESP_ERROR_CHECK(display_text(MARGIN, y, value, color, BG));
-}
-
-static void title(const char *value)
-{
-    ESP_ERROR_CHECK(display_fill(0, 0, BOARD_LCD_WIDTH, 25, PANEL));
-    ESP_ERROR_CHECK(display_text_scaled(MARGIN, 5, value, 2, TEXT, PANEL));
+    ui_line(MARGIN, y, BODY_WIDTH, value, color, UI_BG);
 }
 
 static void clean_ssid(const wifi_network_t *entry, char value[33])
@@ -81,21 +76,20 @@ static void clean_ssid(const wifi_network_t *entry, char value[33])
 
 static void draw_row(unsigned row, const char *label, const char *detail, bool selected)
 {
-    int top = 29 + row * 25;
-    uint16_t bg = selected ? SELECTED : PANEL;
-    ESP_ERROR_CHECK(display_fill(MARGIN, top, BODY_WIDTH, 24, bg));
-    ESP_ERROR_CHECK(display_utf8_line(MARGIN + 5, top, BODY_WIDTH - 10, &label, TEXT, bg));
+    int top = 26 + row * 29;
+    uint16_t bg = selected ? UI_SELECTED : UI_BG;
+    ESP_ERROR_CHECK(display_fill(MARGIN, top, BODY_WIDTH, 28, bg));
+    ui_line(MARGIN + 5, top, BODY_WIDTH - 10, label, UI_TEXT, bg);
     if (detail) {
-        ESP_ERROR_CHECK(display_text(MARGIN + 5, top + 16, detail, ACCENT, bg));
+        ESP_ERROR_CHECK(display_text(MARGIN + 5, top + 18, detail, UI_ACCENT, bg));
     }
 }
 
 static void draw_menu(const char *const *labels, unsigned count)
 {
-    unsigned first = selection / ROWS * ROWS;
-    for (unsigned row = 0; row < ROWS && first + row < count; ++row) {
-        unsigned index = first + row;
-        draw_row(row, labels[index], NULL, index == selection);
+    for (unsigned row = 0; row < MENU_COUNT; ++row) {
+        ui_row(MARGIN, 26 + row * 22, BODY_WIDTH, 21, row < count ? labels[row] : NULL,
+               row < count && row == selection);
     }
 }
 
@@ -105,13 +99,18 @@ static void draw_networks(void)
     unsigned count = saved ? snapshot.saved_count : snapshot.nearby_count;
     const wifi_network_t *entries = saved ? snapshot.saved : snapshot.nearby;
     if (count == 0) {
-        line(46, saved ? "No saved networks" : snapshot.scanning ? "Scanning 2.4 GHz..." : "No networks found", MUTED);
+        ESP_ERROR_CHECK(display_fill(MARGIN, 26, BODY_WIDTH, 87, UI_BG));
+        line(30, saved ? "No saved networks" : snapshot.scanning ? "Scanning 2.4 GHz..." : "No networks found", UI_MUTED);
         return;
     }
     unsigned selected = selection < count ? selection : 0;
-    unsigned first = selected / ROWS * ROWS;
-    for (unsigned row = 0; row < ROWS && first + row < count; ++row) {
+    unsigned first = selected / NETWORK_ROWS * NETWORK_ROWS;
+    for (unsigned row = 0; row < NETWORK_ROWS; ++row) {
         unsigned index = first + row;
+        if (index >= count) {
+            ESP_ERROR_CHECK(display_fill(MARGIN, 26 + row * 29, BODY_WIDTH, 28, UI_BG));
+            continue;
+        }
         const wifi_network_t *entry = &entries[index];
         char ssid[33];
         char detail[35];
@@ -133,10 +132,16 @@ static void draw_networks(void)
 static void draw(void *context, bool new_page)
 {
     wifi_service_snapshot(&snapshot);
-    ESP_ERROR_CHECK(display_fill(0, 25, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 25, BG));
+    bool changed = new_page || page != drawn_page;
+    if (changed) {
+        ui_clear();
+    }
+    drawn_page = page;
     switch (page) {
     case MENU: {
-        title("Wi-Fi");
+        if (changed) {
+            ui_title("Wi-Fi");
+        }
         const char *labels[] = {"Scan nearby", "Saved networks", "Retry connection",
                                 snapshot.status == WIFI_STATUS_OFF ? "Turn Wi-Fi on" : "Turn Wi-Fi off"};
         draw_menu(labels, MENU_COUNT);
@@ -144,36 +149,43 @@ static void draw(void *context, bool new_page)
     }
     case NEARBY:
     case SAVED:
-        title(page == NEARBY ? "Nearby Wi-Fi" : "Saved Wi-Fi");
+        if (changed) {
+            ui_title(page == NEARBY ? "Nearby Wi-Fi" : "Saved Wi-Fi");
+        }
         draw_networks();
         break;
     case NETWORK: {
-        title("Network");
+        char ssid[33];
+        clean_ssid(&network, ssid);
+        ui_line(MARGIN, 4, BODY_WIDTH, ssid, UI_TEXT, UI_BG);
         const char *labels[] = {"Connect", "Enter new password", "Forget network"};
         unsigned count = selected_saved() ? 3 : 1;
         draw_menu(labels, count);
         break;
     }
     case PASSWORD:
-        title("Wi-Fi password");
+        if (changed) {
+            ui_title("Wi-Fi password");
+        }
         text_editor_draw(&password, true, notice);
         return;
     case PASSWORD_CONFIRM: {
-        title("Confirm password");
+        ui_title("Wi-Fi password");
         const char *labels[] = {"Connect", "Keep editing", "Cancel"};
         draw_menu(labels, 3);
         break;
     }
     case FORGET_CONFIRM: {
-        title("Forget network");
+        ui_title("Forget network");
         const char *labels[] = {"Cancel", "Forget this network"};
         draw_menu(labels, 2);
         break;
     }
     }
     const char *status = notice ? notice : snapshot.notice ? snapshot.notice : wifi_service_status_label(snapshot.status);
-    line(108, status, ACCENT);
-    line(121, "L/R: move   Hold: select   Both: back", MUTED);
+    if (*status) {
+        line(117, status, UI_ACCENT);
+    }
 }
 
 static unsigned item_count(void)

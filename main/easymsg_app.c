@@ -4,10 +4,10 @@
 #include "display.h"
 #include "easymsg_discovery.h"
 #include "lwip/ip4_addr.h"
+#include "ui.h"
 #include "wifi_service.h"
 
-enum { BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7, ACCENT = 0x6ef5 };
-enum { ROWS = 3, WIDTH = BOARD_LCD_WIDTH - 16 };
+enum { ROWS = 4, WIDTH = BOARD_LCD_WIDTH - 16 };
 static unsigned selection;
 static bool details;
 static easymsg_peer_t chosen;
@@ -27,50 +27,48 @@ static void close_app(void *context)
 
 static void line(int y, const char *text, uint16_t ink, uint16_t background)
 {
-    ESP_ERROR_CHECK(display_utf8_line(8, y, WIDTH, &text, ink, background));
+    ui_line(UI_MARGIN, y, WIDTH, text, ink, background);
 }
 
 static void draw(void *context, bool new_page)
 {
-    ESP_ERROR_CHECK(display_fill(0, 0, BOARD_LCD_WIDTH, 25, PANEL));
-    ESP_ERROR_CHECK(display_text_scaled(8, 5, "EasyMsg", 2, TEXT, PANEL));
-    ESP_ERROR_CHECK(display_fill(0, 25, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 25, BG));
+    if (new_page) {
+        ui_clear();
+    }
     if (details) {
         ip4_addr_t address = {.addr = chosen.address};
         char ip[IP4ADDR_STRLEN_MAX];
         ip4addr_ntoa_r(&address, ip, sizeof(ip));
-        line(32, chosen.name[0] ? chosen.name : chosen.id, TEXT, BG);
-        line(51, ip, MUTED, BG);
-        line(77, "Pairing is unavailable", ACCENT, BG);
-        line(118, "Both: back", MUTED, BG);
+        line(8, chosen.name[0] ? chosen.name : chosen.id, UI_TEXT, UI_BG);
+        line(38, ip, UI_MUTED, UI_BG);
+        line(62, "Unverified device", UI_ACCENT, UI_BG);
         return;
+    }
+    if (new_page) {
+        ui_title("EasyMsg");
     }
     bool listening;
     unsigned count = easymsg_discovery_count(&listening);
     if (selection >= count) {
         selection = 0;
     }
-    if (start_result != ESP_OK) {
-        line(37, "Discovery unavailable", ACCENT, BG);
-    } else if (wifi_service_status() != WIFI_STATUS_CONNECTED) {
-        line(37, "Connect to Wi-Fi first", ACCENT, BG);
-    } else if (count == 0) {
-        line(37, listening ? "Looking for EasyMsg devices" : "Opening LAN discovery", MUTED, BG);
-    }
     unsigned first = selection / ROWS * ROWS;
-    for (unsigned row = 0; row < ROWS && row + first < count; ++row) {
+    for (unsigned row = 0; row < ROWS; ++row) {
         easymsg_peer_t peer;
         unsigned index = first + row;
-        uint16_t fill = index == selection ? SELECTED : PANEL;
         if (easymsg_discovery_peer(index, &peer)) {
-            ESP_ERROR_CHECK(display_fill(0, 29 + 24 * row, BOARD_LCD_WIDTH, 23, fill));
-            line(31 + 24 * row, peer.name[0] ? peer.name : peer.id, TEXT, fill);
+            ui_row(UI_MARGIN, 27 + 21 * row, WIDTH, 20, peer.name[0] ? peer.name : peer.id, index == selection);
+        } else {
+            ui_row(UI_MARGIN, 27 + 21 * row, WIDTH, 20, NULL, false);
         }
     }
-    if (count) {
-        line(101, "Discovered devices are unverified", ACCENT, BG);
+    if (count == 0) {
+        const char *status = start_result != ESP_OK ? "Discovery unavailable" :
+            wifi_service_status() != WIFI_STATUS_CONNECTED ? "Wi-Fi disconnected" :
+            listening ? "Searching LAN..." : "Opening LAN discovery";
+        line(29, status, UI_MUTED, UI_BG);
     }
-    line(118, "L/R: move  Hold: info  Both: back", MUTED, BG);
+    line(117, count ? "Unverified devices" : "", UI_ACCENT, UI_BG);
 }
 
 static app_action_t input(void *context, button_event_t event)

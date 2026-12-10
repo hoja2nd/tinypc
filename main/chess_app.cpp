@@ -1,5 +1,6 @@
 #define CHESS_NO_EXCEPTIONS
 #include "vendor/chess.hpp"
+#include "assets/chess_pieces.h"
 
 #include <array>
 #include <atomic>
@@ -18,6 +19,7 @@ extern "C" {
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "storage.h"
+#include "ui.h"
 }
 
 namespace {
@@ -31,12 +33,19 @@ using chess::Square;
 constexpr const char *TAG = "chess";
 constexpr const char *save_name = "chess-game.v1";
 constexpr int mate_score = 12000;
-constexpr uint16_t background = 0x1083;
-constexpr uint16_t text = 0xffde;
-constexpr uint16_t wood_light = 0xe6b7;
-constexpr uint16_t wood_dark = 0x9bd0;
-constexpr uint16_t legal_square = 0x8671;
-constexpr uint16_t focus_square = 0xff22;
+constexpr unsigned tile_size = 16;
+constexpr int board_x = 3;
+constexpr int board_y = 3;
+constexpr int side_x = 140;
+constexpr int side_width = 96;
+constexpr uint8_t legal_dot = 0x10;
+constexpr uint8_t focus_border = 0x20;
+constexpr uint8_t source_border = 0x40;
+constexpr uint8_t check_border = 0x80;
+constexpr uint16_t wood_light = 0xded7;
+constexpr uint16_t wood_dark = 0x74cf;
+constexpr uint16_t focus_square = 0xfec5;
+constexpr uint16_t check_square = 0xfb0c;
 constexpr std::array<int, 6> values = {100, 320, 330, 500, 900, 0};
 constexpr const char *modes[] = {"Resume saved game", "New vs CPU - easy", "New vs CPU - normal", "New local game"};
 
@@ -61,6 +70,12 @@ struct Game {
     Mode mode = Mode::easy;
     Page page = Page::menu;
     const char *notice = nullptr;
+    std::array<uint8_t, 64> painted_tiles{};
+    bool board_painted = false;
+    Page painted_page = Page::menu;
+    size_t painted_moves = 0;
+    unsigned painted_promotion = 0;
+    const char *painted_notice = nullptr;
 };
 
 Game *game;
@@ -268,31 +283,128 @@ bool resume(Game &state)
     return true;
 }
 
-void caption(int y, const char *message)
+void caption(int y, const char *message, uint16_t ink = UI_TEXT)
 {
-    ESP_ERROR_CHECK(display_text(139, y, message, text, background));
+    ui_line(side_x, y, side_width, message, ink, UI_BG);
 }
 
-void draw_board(const Game &state)
+char piece_ink(int type, int x, int y)
 {
-    for (int square = 0; square < 64; ++square) {
-        int x = 4 + (square % 8) * 16;
-        int y = 4 + (7 - square / 8) * 16;
-        uint16_t tile = ((square % 8) + (square / 8)) % 2 ? wood_light : wood_dark;
-        if (state.page == Page::target && (state.squares & (uint64_t{1} << square))) {
-            tile = legal_square;
+    return x >= 1 && x <= 14 && y >= 1 && y <= 14 ? chess_pieces[type][y - 1][x - 1] : '.';
+}
+
+uint16_t tile_pixel(uint16_t paper, uint8_t appearance, int x, int y)
+{
+    const int piece = appearance & 0x0f;
+    const bool occupied = piece != static_cast<int>(chess::Piece::NONE);
+    if (x == 0 || x == 15 || y == 0 || y == 15) {
+        if (appearance & focus_border) {
+            return focus_square;
         }
-        if ((state.page == Page::piece || state.page == Page::target || state.page == Page::promotion) &&
-            (square == state.focus || square == state.source)) {
-            tile = focus_square;
+        if (appearance & source_border) {
+            return UI_ACCENT;
         }
-        ESP_ERROR_CHECK(display_fill(x, y, 16, 16, tile));
-        const auto piece = state.board.at(Square(square));
-        if (piece != chess::Piece::NONE) {
-            char label[] = {static_cast<std::string_view>(piece)[0], '\0'};
-            ESP_ERROR_CHECK(display_text(x + 5, y + 4, label, 0, tile));
+        if (appearance & check_border) {
+            return check_square;
         }
     }
+    if (appearance & legal_dot) {
+        const int dx = x - (occupied ? 12 : 7);
+        const int dy = y - (occupied ? 3 : 7);
+        const int distance = dx * dx + dy * dy;
+        if (distance <= 4) {
+            return occupied && distance <= 1 ? UI_ACCENT : 0x1b29;
+        }
+    }
+    if (!occupied) {
+        return paper;
+    }
+    const int type = piece % 6;
+    const bool black = piece >= 6;
+    switch (piece_ink(type, x, y)) {
+    case '#': return black ? 0x21aa : 0xeee0;
+    case '+': return black ? 0x6433 : 0xffff;
+    case '=': return black ? 0x1126 : 0xc4ef;
+    default:
+        if (piece_ink(type, x - 1, y) != '.' || piece_ink(type, x + 1, y) != '.' ||
+            piece_ink(type, x, y - 1) != '.' || piece_ink(type, x, y + 1) != '.') {
+            return black ? 0x0c21 : 0x6288;
+        }
+        return paper;
+    }
+}
+
+void draw_tile(int screen_x, int screen_y, uint16_t paper, uint8_t appearance)
+{
+    uint16_t pixels[tile_size * tile_size];
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            pixels[y * tile_size + x] = tile_pixel(paper, appearance, x, y);
+        }
+    }
+    ESP_ERROR_CHECK(display_image(screen_x, screen_y, tile_size, tile_size, pixels));
+}
+
+uint16_t tile_paper(int file, int rank)
+{
+    return (file + rank) % 2 ? wood_light : wood_dark;
+}
+
+void draw_board_row(void *context, int screen_x, int screen_y, int width, uint16_t *pixels)
+{
+    const auto &tiles = static_cast<const Game *>(context)->painted_tiles;
+    const int y = screen_y - board_y;
+    const int rank = 7 - y / 16;
+    for (int col = 0; col < width; ++col) {
+        const int x = screen_x - board_x + col;
+        const int file = x / 16;
+        pixels[col] = tile_pixel(tile_paper(file, rank), tiles[rank * 8 + file], x % 16, y % 16);
+    }
+}
+
+void draw_board(Game &state)
+{
+    const bool choosing = state.page == Page::piece || state.page == Page::target || state.page == Page::promotion;
+    const bool destinations = state.page == Page::target || state.page == Page::promotion;
+    const int checked = state.board.inCheck() ? state.board.kingSq(state.board.sideToMove()).index() : -1;
+#if CONFIG_TINYPC_PLATFORM_TESTS
+    unsigned count = 0;
+    int64_t started = esp_timer_get_time();
+#endif
+    for (int square = 0; square < 64; ++square) {
+        auto appearance = static_cast<uint8_t>(static_cast<int>(state.board.at(Square(square))));
+        if (destinations && (state.squares & (uint64_t{1} << square))) {
+            appearance |= legal_dot;
+        }
+        if (choosing && square == state.focus) {
+            appearance |= focus_border;
+        }
+        if (destinations && square == state.source) {
+            appearance |= source_border;
+        }
+        if (square == checked) {
+            appearance |= check_border;
+        }
+        if (!state.board_painted || appearance != state.painted_tiles[square]) {
+            if (state.board_painted) {
+                const int file = square % 8, rank = square / 8;
+                draw_tile(board_x + file * 16, board_y + (7 - rank) * 16, tile_paper(file, rank), appearance);
+            }
+            state.painted_tiles[square] = appearance;
+#if CONFIG_TINYPC_PLATFORM_TESTS
+            ++count;
+#endif
+        }
+    }
+    if (!state.board_painted) {
+        ESP_ERROR_CHECK(display_draw_rows(board_x, board_y, 128, 128, draw_board_row, &state));
+    }
+    state.board_painted = true;
+#if CONFIG_TINYPC_PLATFORM_TESTS
+    if (count) {
+        ESP_LOGI(TAG, "BOARD_TILES count=%u us=%lld", count, static_cast<long long>(esp_timer_get_time() - started));
+    }
+#endif
 }
 
 chess::PieceType promotion_type(unsigned choice)
@@ -399,9 +511,10 @@ app_action_t chess_app_input(void *context, button_event_t event)
 
 void chess_app_draw(void *context, bool new_page)
 {
-    ESP_ERROR_CHECK(display_fill(0, 0, 240, 135, background));
     if (!game) {
-        caption(25, "Low memory");
+        ui_clear();
+        ui_title("Chess");
+        ui_line(UI_MARGIN, 35, 224, "Low memory", UI_ACCENT, UI_BG);
         return;
     }
     Game &state = *game;
@@ -412,46 +525,70 @@ void chess_app_draw(void *context, bool new_page)
         }
     }
     if (state.page == Page::menu) {
-        ESP_ERROR_CHECK(display_text_scaled(8, 6, "Chess", 2, text, background));
-        for (unsigned item = 0; item < std::size(modes); ++item) {
-            auto color = item == state.menu ? legal_square : background;
-            ESP_ERROR_CHECK(display_fill(8, 30 + item * 19, 224, 16, color));
-            ESP_ERROR_CHECK(display_text(13, 34 + item * 19, modes[item], item == state.menu ? 0 : text, color));
+        if (new_page) {
+            ui_clear();
+            ui_title("Chess");
         }
-        ESP_ERROR_CHECK(display_text(8, 118, state.notice ? state.notice : "L: down   R: up   Hold: open", text, background));
+        for (unsigned item = 0; item < std::size(modes); ++item) {
+            ui_row(UI_MARGIN, 27 + item * 21, 224, 20, modes[item], item == state.menu);
+        }
+        ui_line(UI_MARGIN, 113, 224, state.notice ? state.notice : "", UI_ACCENT, UI_BG);
         return;
     }
-    draw_board(state);
-    caption(11, "Chess");
-    caption(29, state.board.sideToMove() == Color::WHITE ? "White to move" : "Black to move");
-    switch (state.page) {
-    case Page::piece:
-        caption(47, "Choose piece");
-        break;
-    case Page::target:
-        caption(47, "Choose target");
-        break;
-    case Page::promotion: {
-        static const char *const labels[] = {"Queen", "Rook", "Bishop", "Knight"};
-        caption(47, labels[state.promotion]);
-        caption(61, "Promotion choice");
-        break;
+    const bool first_board = new_page || !state.board_painted;
+    if (first_board) {
+        ui_clear();
+        state.board_painted = false;
     }
-    case Page::thinking:
-        caption(47, "CPU thinking");
-        break;
-    case Page::finished:
-        caption(47, state.notice ? "Round ended" : !state.legal.empty() ? "Draw" : state.board.inCheck() ? "Checkmate" : "Stalemate");
-        break;
-    case Page::menu:
-        break;
+    draw_board(state);
+    if (!first_board && state.page == state.painted_page && state.record.size() == state.painted_moves &&
+        state.promotion == state.painted_promotion && state.notice == state.painted_notice) {
+        return;
+    }
+    state.painted_page = state.page;
+    state.painted_moves = state.record.size();
+    state.painted_promotion = state.promotion;
+    state.painted_notice = state.notice;
+    ESP_ERROR_CHECK(display_fill(side_x, 0, side_width, 135, UI_BG));
+
+    const bool white = state.board.sideToMove() == Color::WHITE;
+    const bool checked = state.board.inCheck();
+    if (state.page == Page::finished && state.legal.empty()) {
+        caption(10, checked ? "Checkmate" : "Stalemate", UI_ACCENT);
+        caption(32, checked ? (white ? "Black wins" : "White wins") : "Draw");
+    } else if (state.page == Page::finished && automatic_draw(state.board)) {
+        caption(10, "Draw", UI_ACCENT);
+        caption(32, state.board.isInsufficientMaterial() ? "Material" :
+                     state.board.halfMoveClock() >= 150 ? "75 moves" : "Repetition");
+    } else {
+        caption(10, white ? "White turn" : "Black turn");
+        if (checked) {
+            caption(32, "Check", check_square);
+        } else if (state.page == Page::thinking) {
+            caption(32, "CPU thinking", UI_ACCENT);
+        }
+    }
+    caption(55, state.mode == Mode::easy ? "CPU Easy" : state.mode == Mode::normal ? "CPU Normal" : "Local 2P", UI_MUTED);
+    if (state.page == Page::promotion) {
+        static constexpr const char *pieces[] = {"Queen", "Rook", "Bishop", "Knight"};
+        for (unsigned i = 0; i < 4; ++i) {
+            auto piece = chess::Piece(promotion_type(i), state.board.sideToMove());
+            auto appearance = static_cast<uint8_t>(static_cast<int>(piece));
+            if (i == state.promotion) {
+                appearance |= focus_border;
+            }
+            draw_tile(side_x + i * 23, 77, UI_PANEL, appearance);
+        }
+        caption(96, pieces[state.promotion], UI_ACCENT);
+    } else {
+        char moves[13];
+        std::snprintf(moves, sizeof(moves), "Moves %u", static_cast<unsigned>(state.record.size() - 1));
+        caption(79, moves, UI_MUTED);
     }
     if (state.notice) {
-        caption(78, state.notice);
+        const char *notice = state.notice;
+        ESP_ERROR_CHECK(display_utf8_line(side_x, 116, side_width, &notice, UI_ACCENT, UI_BG));
     }
-    caption(104, "L/R: move");
-    caption(116, "Hold: select");
-    caption(127, "Both: back");
 }
 
 #if CONFIG_TINYPC_PLATFORM_TESTS

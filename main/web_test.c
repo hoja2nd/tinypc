@@ -88,7 +88,7 @@ static void verify_image(web_document_t *doc, const char *url, const char *tag, 
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
-void web_test_run(void)
+void web_test_run(bool local_fixtures)
 {
     web_document_t *doc = calloc(1, sizeof(*doc));
     if (!doc || !html_fixture(doc)) {
@@ -126,24 +126,26 @@ void web_test_run(void)
     } else {
         ESP_LOGI(TAG, "BAD_CERTIFICATE_REJECTED_PASS");
     }
-    if (!rejects_certificate(doc, "https://192.168.137.1:8843/", "HTTPS certificate has expired", &cancelled, error)) {
-        ESP_LOGW(TAG, "EXPIRED_CERTIFICATE_FIXTURE_MISSING %s", error);
-    } else {
-        ESP_LOGI(TAG, "EXPIRED_CERTIFICATE_REJECTED_PASS");
-    }
-    verify_image(doc, "http://192.168.137.1:8844/red-blue.jpg", "JPEG", &cancelled);
-    verify_image(doc, "http://192.168.137.1:8844/red-blue.png", "PNG", &cancelled);
-    if (!web_fetch(doc, "http://192.168.137.1:8844/oversize.png", &cancelled, error) &&
-        strcmp(error, "Image exceeds 32 KiB limit") == 0) {
-        ESP_LOGI(TAG, "OVERSIZE_IMAGE_REJECTED_PASS");
-    } else {
-        ESP_LOGW(TAG, "OVERSIZE_FIXTURE_MISSING %s", error);
-    }
-    if (!web_fetch(doc, "http://192.168.137.1:8844/corrupt.png", &cancelled, error) &&
-        strcmp(error, "Invalid PNG data") == 0) {
-        ESP_LOGI(TAG, "MALFORMED_IMAGE_REJECTED_PASS");
-    } else {
-        ESP_LOGW(TAG, "MALFORMED_FIXTURE_MISSING %s", error);
+    if (local_fixtures) {
+        if (!rejects_certificate(doc, "https://192.168.137.1:8843/", "HTTPS certificate has expired", &cancelled, error)) {
+            ESP_LOGW(TAG, "EXPIRED_CERTIFICATE_FIXTURE_MISSING %s", error);
+        } else {
+            ESP_LOGI(TAG, "EXPIRED_CERTIFICATE_REJECTED_PASS");
+        }
+        verify_image(doc, "http://192.168.137.1:8844/red-blue.jpg", "JPEG", &cancelled);
+        verify_image(doc, "http://192.168.137.1:8844/red-blue.png", "PNG", &cancelled);
+        if (!web_fetch(doc, "http://192.168.137.1:8844/oversize.png", &cancelled, error) &&
+            strcmp(error, "Image exceeds 32 KiB limit") == 0) {
+            ESP_LOGI(TAG, "OVERSIZE_IMAGE_REJECTED_PASS");
+        } else {
+            ESP_LOGW(TAG, "OVERSIZE_FIXTURE_MISSING %s", error);
+        }
+        if (!web_fetch(doc, "http://192.168.137.1:8844/corrupt.png", &cancelled, error) &&
+            strcmp(error, "Invalid PNG data") == 0) {
+            ESP_LOGI(TAG, "MALFORMED_IMAGE_REJECTED_PASS");
+        } else {
+            ESP_LOGW(TAG, "MALFORMED_FIXTURE_MISSING %s", error);
+        }
     }
     char search[WEB_URL_LIMIT + 1];
     if (web_search_url("tiny pc", search) && web_fetch(doc, search, &cancelled, error) && doc->link_count && doc->body[0]) {

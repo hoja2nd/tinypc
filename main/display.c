@@ -203,6 +203,26 @@ esp_err_t display_image(int x, int y, int width, int height, const uint16_t *rgb
     return ESP_OK;
 }
 
+esp_err_t display_draw_rows(int x, int y, int width, int height, display_row_fn render, void *context)
+{
+    if (!render || width <= 0 || height <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    clipped_image_t clip = clip_image(x, y, width, height);
+    for (int top = 0; top < clip.height; top += STRIP_ROWS) {
+        int rows = clip.height - top < STRIP_ROWS ? clip.height - top : STRIP_ROWS;
+        for (int row = 0; row < rows; ++row) {
+            uint16_t *target = pixels + row * clip.width;
+            render(context, clip.x, clip.y + top + row, clip.width, target);
+            for (int col = 0; col < clip.width; ++col) {
+                target[col] = __builtin_bswap16(target[col]);
+            }
+        }
+        ESP_RETURN_ON_ERROR(draw_strip(clip.x, clip.y + top, clip.width, rows), TAG, "generated strip");
+    }
+    return ESP_OK;
+}
+
 esp_err_t display_sprite(int x, int y, int width, int height, const uint16_t *rgb565, uint16_t transparent)
 {
     if (!valid_image(width, height, rgb565, sizeof(*rgb565))) {
@@ -390,7 +410,7 @@ esp_err_t display_text(int x, int y, const char *text, uint16_t color, uint16_t 
 
 extern const uint8_t hangul_font[] asm("_binary_tiny_hangul_font_start");
 
-static unsigned collect_line(const char **text, int width, uint32_t *codepoints)
+static unsigned collect_line(const char **text, int width, int ascii_width, uint32_t *codepoints)
 {
     unsigned count = 0;
     int used_width = 0;
@@ -401,7 +421,7 @@ static unsigned collect_line(const char **text, int width, uint32_t *codepoints)
             *text = end;
             break;
         }
-        int cell_width = codepoint >= 0xAC00 && codepoint <= 0xD7A3 ? 16 : GLYPH_WIDTH;
+        int cell_width = codepoint >= 0xAC00 && codepoint <= 0xD7A3 ? 16 : ascii_width;
         if (used_width + cell_width > width) {
             break;
         }
@@ -418,19 +438,29 @@ static unsigned collect_line(const char **text, int width, uint32_t *codepoints)
 const char *display_utf8_next_line(const char *text, int width)
 {
     if (text && width >= 16) {
-        collect_line(&text, width, NULL);
+        collect_line(&text, width, GLYPH_WIDTH, NULL);
     }
     return text;
 }
 
-esp_err_t display_utf8_line(int x, int y, int width, const char **text, uint16_t color, uint16_t background)
+const char *display_ui_next_line(const char *text, int width)
+{
+    if (text && width >= 16) {
+        collect_line(&text, width, 8, NULL);
+    }
+    return text;
+}
+
+static esp_err_t utf8_line(int x, int y, int width, const char **text, uint16_t color,
+                           uint16_t background, bool large)
 {
     if (!text || !*text || x < 0 || x >= BOARD_LCD_WIDTH ||
         width < 16 || width > BOARD_LCD_WIDTH - x || y < 0 || y > BOARD_LCD_HEIGHT - 16) {
         return ESP_ERR_INVALID_ARG;
     }
     uint32_t codepoints[BOARD_LCD_WIDTH / GLYPH_WIDTH];
-    unsigned count = collect_line(text, width, codepoints);
+    int ascii_width = large ? 8 : GLYPH_WIDTH;
+    unsigned count = collect_line(text, width, ascii_width, codepoints);
 
     uint16_t ink = __builtin_bswap16(color);
     uint16_t paper = __builtin_bswap16(background);
@@ -455,19 +485,31 @@ esp_err_t display_utf8_line(int x, int y, int width, const char **text, uint16_t
             } else {
                 const uint8_t *glyph = glyphs[codepoint >= 32 && codepoint <= 126 ? codepoint : '?'];
                 for (int row = 0; row < STRIP_ROWS; ++row) {
-                    int bit = top + row - 4;
-                    if (bit >= 0 && bit < 7) {
-                        for (int col = 0; col < 5; ++col) {
-                            if (glyph[col] & (1 << bit)) {
+                    int local_y = top + row - (large ? 1 : 4);
+                    if (local_y >= 0 && local_y < (large ? 14 : 7)) {
+                        int bit = large ? local_y / 2 : local_y;
+                        for (int col = 0; col < ascii_width - 1; ++col) {
+                            int source_col = large ? (col * 4 + 3) / 6 : col;
+                            if (glyph[source_col] & (1 << bit)) {
                                 pixels[row * width + left + col] = ink;
                             }
                         }
                     }
                 }
-                left += GLYPH_WIDTH;
+                left += ascii_width;
             }
         }
         ESP_RETURN_ON_ERROR(draw_strip(x, y + top, width, STRIP_ROWS), TAG, "UTF-8 line");
     }
     return ESP_OK;
+}
+
+esp_err_t display_utf8_line(int x, int y, int width, const char **text, uint16_t color, uint16_t background)
+{
+    return utf8_line(x, y, width, text, color, background, false);
+}
+
+esp_err_t display_ui_line(int x, int y, int width, const char **text, uint16_t color, uint16_t background)
+{
+    return utf8_line(x, y, width, text, color, background, true);
 }

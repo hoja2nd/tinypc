@@ -13,10 +13,10 @@
 #include "freertos/task.h"
 #include "storage.h"
 #include "text_editor.h"
+#include "ui.h"
 #include "web_fetch.h"
 
-enum { BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7, ACCENT = 0x6ef5 };
-enum { WIDTH = BOARD_LCD_WIDTH - 16, LIST_LIMIT = 6, MENU_ROWS = 4, PAGE_ROWS = 5 };
+enum { WIDTH = BOARD_LCD_WIDTH - 16, LIST_LIMIT = 6, MENU_ROWS = 5, PAGE_ROWS = 6 };
 typedef enum { MENU, ADDRESS, SEARCH, LOADING, PAGE, LINKS, HISTORY, FAVORITES } view_t;
 typedef enum { NEW_PAGE, BACK_PAGE, CURRENT_PAGE } navigation_t;
 typedef enum { OPEN_URL, FIND_ON_WEB, READ, GO_BACK, RELOAD, SHOW_LINKS, SHOW_HISTORY, SHOW_FAVORITES, TOGGLE_FAVORITE, ITEMS } item_t;
@@ -234,7 +234,7 @@ static void close_browser(void *context)
 
 static void line(int y, const char *text, uint16_t color, uint16_t background)
 {
-    ESP_ERROR_CHECK(display_utf8_line(8, y, WIDTH, &text, color, background));
+    ui_line(8, y, WIDTH, text, color, background);
 }
 
 static unsigned rows(void)
@@ -276,65 +276,77 @@ static const char *item(unsigned index)
 
 static void draw(void *context, bool new_page)
 {
-    ESP_ERROR_CHECK(display_fill(0, 0, BOARD_LCD_WIDTH, 24, PANEL));
-    ESP_ERROR_CHECK(display_fill(0, 24, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 24, BG));
+    static view_t drawn_view;
     if (!browser) {
-        line(4, "Web", TEXT, PANEL);
-        line(35, "Out of memory", ACCENT, BG);
+        ui_clear();
+        ui_title("Web");
+        line(35, "Out of memory", UI_ACCENT, UI_BG);
         return;
     }
     receive_page();
     static const char *const titles[] = {"Web", "Open URL", "Search", "Loading", "Page", "Page links", "History", "Favorites"};
     view_t mode = browser->view;
+    bool changed = new_page || mode != drawn_view;
+    drawn_view = mode;
+    if (changed) {
+        ui_clear();
+    }
     const char *title = titles[mode];
     if (mode == PAGE && browser->current->document.title[0]) {
         title = browser->current->document.title;
     } else if (mode == PAGE && browser->current->document.image.pixels) {
         title = "Image";
     }
-    line(4, title, TEXT, PANEL);
-    const char *footer = "L/R: move  Hold: select  Both: back";
+    if (changed && mode == PAGE) {
+        line(4, title, UI_TEXT, UI_BG);
+    } else if (changed) {
+        ui_title(title);
+    }
     if (mode == ADDRESS || mode == SEARCH) {
         text_editor_draw(&browser->editor, false, browser->notice[0] ? browser->notice : NULL);
         return;
     }
-    if (mode == LOADING) {
-        line(45, "Waiting for response...", TEXT, BG);
-        footer = "Both: cancel";
-    } else if (mode == PAGE) {
+    if (mode == PAGE) {
         const web_document_t *document = &browser->current->document;
         const web_image_t *image = &document->image;
         if (image->pixels) {
             int x = (BOARD_LCD_WIDTH - image->width) / 2;
-            int y = 24 + (WEB_IMAGE_HEIGHT - image->height) / 2;
+            int y = UI_HEADER + (110 - image->height) / 2;
             ESP_ERROR_CHECK(display_image(x, y, image->width, image->height, image->pixels));
-            footer = "Both: menu";
         } else {
             const char *text = document->body + browser->offset;
             if (!*text) {
-                line(34, "No readable text", MUTED, BG);
+                text = "No readable text";
             }
-            for (unsigned row = 0; row < PAGE_ROWS && *text; ++row) {
-                ESP_ERROR_CHECK(display_utf8_line(8, 26 + row * 16, WIDTH, &text, TEXT, BG));
+            unsigned rows_to_draw = document->clipped || browser->notice[0] ? PAGE_ROWS - 1 : PAGE_ROWS;
+            for (unsigned row = 0; row < rows_to_draw; ++row) {
+                ESP_ERROR_CHECK(display_ui_line(8, 26 + row * 16, WIDTH, &text, UI_TEXT, UI_BG));
             }
-            footer = document->clipped ? "Limited text  Both: menu" : "L/R: scroll  Hold: links  Both: menu";
+            if (document->clipped && !browser->notice[0]) {
+                line(117, "Page excerpt", UI_MUTED, UI_BG);
+            }
         }
-    } else {
+    } else if (mode != LOADING) {
         unsigned count = rows();
-        unsigned start = (browser->selected / MENU_ROWS) * MENU_ROWS;
-        if (!count) {
-            line(36, "No entries", MUTED, BG);
+        unsigned visible = browser->notice[0] ? MENU_ROWS - 1 : MENU_ROWS;
+        unsigned start = (browser->selected / visible) * visible;
+        ESP_ERROR_CHECK(display_fill(UI_MARGIN, 106, WIDTH, 29, UI_BG));
+        for (unsigned i = 0; i < visible; ++i) {
+            ui_row(UI_MARGIN, 27 + i * 20, WIDTH, 19, start + i < count ? item(start + i) : NULL,
+                   start + i < count && start + i == browser->selected);
         }
-        for (unsigned i = 0; i < MENU_ROWS && start + i < count; ++i) {
-            uint16_t fill = start + i == browser->selected ? SELECTED : PANEL;
-            ESP_ERROR_CHECK(display_fill(8, 25 + i * 20, WIDTH, 19, fill));
-            line(26 + i * 20, item(start + i), TEXT, fill);
+        if (!count) {
+            line(29, "No entries", UI_MUTED, UI_BG);
         }
     }
     if (browser->notice[0]) {
-        line(104, browser->notice, ACCENT, BG);
+        const char *notice = browser->notice;
+        int y = mode == PAGE ? 117 : 106;
+        ESP_ERROR_CHECK(display_utf8_line(8, y, WIDTH, &notice, UI_ACCENT, UI_BG));
+        if (mode != PAGE && *notice) {
+            ESP_ERROR_CHECK(display_utf8_line(8, 118, WIDTH, &notice, UI_ACCENT, UI_BG));
+        }
     }
-    ESP_ERROR_CHECK(display_text(8, 124, footer, MUTED, BG));
 }
 
 static void favorite(void)
@@ -437,14 +449,14 @@ static void scroll(bool down)
     const char *body = browser->current->document.body;
     const char *current = body + browser->offset;
     if (down) {
-        const char *next = display_utf8_next_line(current, WIDTH);
+        const char *next = display_ui_next_line(current, WIDTH);
         if (*next) {
             browser->offset = next - body;
         }
         return;
     }
     for (const char *start = body; start < current;) {
-        const char *next = display_utf8_next_line(start, WIDTH);
+        const char *next = display_ui_next_line(start, WIDTH);
         if (next >= current || next <= start) {
             browser->offset = start - body;
             break;

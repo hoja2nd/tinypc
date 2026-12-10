@@ -23,6 +23,7 @@
 #include "quickdraw.h"
 #include "storage.h"
 #include "text_editor.h"
+#include "ui.h"
 #ifdef CONFIG_TINYPC_NETWORKING
 #include "easymsg_app.h"
 #include "system_clock.h"
@@ -32,13 +33,12 @@
 #endif
 
 enum {
-    BG = 0x1083, PANEL = 0x2126, SELECTED = 0x1acc, TEXT = 0xffff, MUTED = 0xb5f7,
-    ACCENT = 0x6ef5, MARGIN = 8, BODY_WIDTH = BOARD_LCD_WIDTH - 2 * MARGIN,
+    MARGIN = UI_MARGIN, BODY_WIDTH = BOARD_LCD_WIDTH - 2 * MARGIN,
     DEFAULT_BRIGHTNESS = 100, MIN_BRIGHTNESS = 10, BRIGHTNESS_STEP = 10,
 };
 
-typedef enum { HOME, EDITOR, EDITOR_MENU, URL_LIST, HISTORY_LIST, SUBMITTED, SETTINGS, SETTING_EDIT, SYSTEM_INFO } view_t;
-typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SETTINGS_COUNT } setting_t;
+typedef enum { HOME, EDITOR, EDITOR_MENU, URL_LIST, HISTORY_LIST, SUBMITTED, SETTINGS, SETTING_EDIT, SYSTEM_INFO, CONTROLS } view_t;
+typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SHOW_CONTROLS, SETTINGS_COUNT } setting_t;
 
 static const uint16_t timeout_seconds[] = {0, 15, 30, 60, 120, 300};
 enum { TIMEOUT_COUNT = sizeof(timeout_seconds) / sizeof(timeout_seconds[0]) };
@@ -51,6 +51,7 @@ typedef struct {
     unsigned list_choice;
     unsigned result_page;
     unsigned suggestion_count;
+    unsigned controls_page;
     bool masked;
     setting_t setting;
     uint8_t brightness;
@@ -72,7 +73,7 @@ void web_test_display(void);
 void easymsg_test_packets(void);
 #endif
 static const char *const view_names[] = {
-    "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO",
+    "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO", "CONTROLS",
 };
 static const char *const event_names[] = {
     "none", "left_tap", "right_tap", "both_tap", "left_hold", "right_hold", "both_hold",
@@ -82,7 +83,7 @@ enum { SUBMIT, KEEP_EDITING, CANCEL_INPUT, URL_SUGGESTIONS, RECENT_INPUT, PASSWO
 static const char *const editor_items[] = {
     "Submit", "Keep editing", "Cancel input", "URL suggestions", "Recent input", "Password mode",
 };
-static const char *const settings_items[] = {"Brightness", "Screen timeout"};
+static const char *const settings_items[] = {"Brightness", "Screen timeout", "Controls"};
 static union {
     input_history_t history;
     char suggestions[URL_SUGGESTION_COUNT][TEXT_EDITOR_LIMIT + 1];
@@ -157,30 +158,19 @@ static bool save_setting(shell_t *shell)
 
 static void clear_body(int y, int height)
 {
-    ESP_ERROR_CHECK(display_fill(MARGIN, y, BODY_WIDTH, height, BG));
+    ESP_ERROR_CHECK(display_fill(MARGIN, y, BODY_WIDTH, height, UI_BG));
 }
 
 static void line(int y, const char *message, uint16_t ink)
 {
-    ESP_ERROR_CHECK(display_text(MARGIN, y, message, ink, BG));
+    ui_line(MARGIN, y, BODY_WIDTH, message, ink, UI_BG);
 }
 
-static void header(const char *title)
-{
-    ESP_ERROR_CHECK(display_fill(0, 0, BOARD_LCD_WIDTH, 25, PANEL));
-    ESP_ERROR_CHECK(display_text_scaled(MARGIN, 5, title, 2, TEXT, PANEL));
-}
-
-enum { MENU_ROWS = 3 };
+enum { MENU_ROWS = 5 };
 
 static void draw_menu_row(unsigned row, const char *title, bool selected)
 {
-    int y = 30 + row * 24;
-    uint16_t background = title ? (selected ? SELECTED : PANEL) : BG;
-    ESP_ERROR_CHECK(display_fill(MARGIN, y, BODY_WIDTH, 21, background));
-    if (title) {
-        ESP_ERROR_CHECK(display_utf8_line(MARGIN + 7, y + 2, BODY_WIDTH - 14, &title, TEXT, background));
-    }
+    ui_row(MARGIN, 27 + row * 21, BODY_WIDTH, 20, title, title && selected);
 }
 
 static void draw_list(const char *const *items, unsigned count, unsigned selected)
@@ -197,13 +187,13 @@ static void draw_editor(const shell_t *shell)
     text_editor_draw(&shell->editor, shell->masked, shell->notice);
 }
 
-enum { RESULT_LINES = 5 };
+enum { RESULT_LINES = 6 };
 
 static const char *result_begin(const shell_t *shell, unsigned page)
 {
     const char *text = shell->editor.text;
     for (unsigned index = 0; *text && index < page * RESULT_LINES; ++index) {
-        text = display_utf8_next_line(text, BODY_WIDTH);
+        text = display_ui_next_line(text, BODY_WIDTH);
     }
     return text;
 }
@@ -211,21 +201,17 @@ static const char *result_begin(const shell_t *shell, unsigned page)
 static void draw_submitted(const shell_t *shell)
 {
     if (shell->masked) {
-        line(40, "Password accepted", TEXT);
-        line(121, "Both: home", MUTED);
+        line(40, "Password accepted", UI_TEXT);
         return;
     }
     if (shell->editor.length == 0) {
-        line(40, "Empty text", MUTED);
-        line(121, "Both: home", MUTED);
+        line(40, "Empty text", UI_MUTED);
         return;
     }
     const char *cursor = result_begin(shell, shell->result_page);
     for (int row = 0; row < RESULT_LINES; ++row) {
-        ESP_ERROR_CHECK(display_utf8_line(MARGIN, 29 + row * 17, BODY_WIDTH, &cursor, TEXT, BG));
+        ESP_ERROR_CHECK(display_ui_line(MARGIN, 28 + row * 17, BODY_WIDTH, &cursor, UI_TEXT, UI_BG));
     }
-    clear_body(121, 8);
-    line(121, *cursor || shell->result_page ? "L: next   R: previous   Both: home" : "Both: home", MUTED);
 }
 
 static void setting_value(char value[12], setting_t setting, uint8_t option)
@@ -244,37 +230,54 @@ static void setting_value(char value[12], setting_t setting, uint8_t option)
 static void draw_settings(const shell_t *shell)
 {
     for (unsigned row = 0; row < SETTINGS_COUNT; ++row) {
-        int y = 34 + row * 30;
-        uint16_t background = row == shell->setting ? SELECTED : PANEL;
+        int y = 27 + row * 25;
+        uint16_t background = row == shell->setting ? UI_SELECTED : UI_BG;
         char value[12];
-        setting_value(value, row, row == BRIGHTNESS ? shell->brightness : shell->timeout_index);
-        ESP_ERROR_CHECK(display_fill(MARGIN, y, BODY_WIDTH, 26, background));
-        ESP_ERROR_CHECK(display_text(15, y + 9, settings_items[row], TEXT, background));
-        ESP_ERROR_CHECK(display_text(177, y + 9, value, ACCENT, background));
+        ui_row(MARGIN, y, BODY_WIDTH, 24, settings_items[row], row == shell->setting);
+        if (row != SHOW_CONTROLS) {
+            setting_value(value, row, row == BRIGHTNESS ? shell->brightness : shell->timeout_index);
+            ui_line(170, y + 4, 62, value, UI_ACCENT, background);
+        }
     }
-    clear_body(94, 8);
-    if (shell->notice) {
-        line(94, shell->notice, ACCENT);
-    }
-    line(109, "L: down   R: up   Hold: edit", MUTED);
-    line(121, "Both: back", MUTED);
+    line(110, shell->notice ? shell->notice : "", UI_ACCENT);
 }
 
 static void draw_setting_edit(const shell_t *shell)
 {
     char value[12];
     setting_value(value, shell->setting, shell->preview);
-    clear_body(50, 45);
-    ESP_ERROR_CHECK(display_text_scaled(MARGIN, 55, value, 2, ACCENT, BG));
+    clear_body(45, 80);
+    ESP_ERROR_CHECK(display_text_scaled(MARGIN, 48, value, 2, UI_ACCENT, UI_BG));
     if (shell->setting == BRIGHTNESS) {
-        ESP_ERROR_CHECK(display_fill(70, 59, 160, 7, PANEL));
-        ESP_ERROR_CHECK(display_fill(70, 59, shell->preview * 160 / 100, 7, ACCENT));
+        ESP_ERROR_CHECK(display_fill(MARGIN, 87, BODY_WIDTH, 7, UI_PANEL));
+        ESP_ERROR_CHECK(display_fill(MARGIN, 87, shell->preview * BODY_WIDTH / 100, 7, UI_ACCENT));
     }
     if (shell->notice) {
-        line(88, shell->notice, ACCENT);
+        line(108, shell->notice, UI_ACCENT);
     }
-    line(109, "L/R: adjust   Hold either: save", MUTED);
-    line(121, "Both tap: cancel   Both hold: home", MUTED);
+}
+
+static const char *const controls[][6] = {
+    {"Navigation", "Tap left  Down / next", "Tap right  Up / previous", "Hold either  Open / select", "Tap both  Back", NULL},
+    {"Home and power", "Tap both  Screen off", "Any button  Screen on", "Hold both 1.4 s  Power off", "Release both for deep sleep", "Right button  Wake"},
+    {"Text input", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Switch symbols", "Hold both  Change case"},
+    {"Finish text", "Start at the full group", "Hold left 1.4 s  Finish", "Release early  Delete", "Web: hold both to exit", NULL},
+    {"Settings", "Tap left/right  Adjust", "Hold either  Save", "Tap both  Cancel edit", "Hold both  Return home", NULL},
+    {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
+    {"Quickdraw", "Tap left/right  Change mode", "Hold either  Start round", "Left button  Fire", "Both buttons  Leave duel", NULL},
+    {"Web and EasyMsg", "Web: tap left/right to scroll", "Web: hold either for links", "EasyMsg: hold for info", "Both buttons  Back", NULL},
+};
+enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
+
+static void draw_controls(unsigned page)
+{
+    line(27, controls[page][0], UI_ACCENT);
+    for (unsigned row = 1; row < 6; ++row) {
+        line(27 + row * 18, controls[page][row] ? controls[page][row] : "", UI_TEXT);
+    }
+    char position[10];
+    snprintf(position, sizeof(position), "%u/%u", page + 1, CONTROL_PAGES);
+    ui_line(192, 4, 40, position, UI_MUTED, UI_BG);
 }
 
 static void draw_system_info(void)
@@ -301,24 +304,23 @@ static void draw_system_info(void)
     esp_err_t fs = storage_space(&total, &free_bytes);
     char message[38];
     snprintf(message, sizeof(message), "ESP32 rev %u.%u   Cores %u", chip.revision / 100, chip.revision % 100, chip.cores);
-    line(31, message, TEXT);
-    snprintf(message, sizeof(message), "Flash usable/physical: %" PRIu32 "/%" PRIu32 " MiB", configured >> 20, physical >> 20);
-    line(43, message, TEXT);
+    line(26, message, UI_TEXT);
+    snprintf(message, sizeof(message), "Flash %" PRIu32 "/%" PRIu32 " MiB", configured >> 20, physical >> 20);
+    line(41, message, UI_TEXT);
     if (fs == ESP_OK) {
         snprintf(message, sizeof(message), "Files free: %u/%u KiB", (unsigned)(free_bytes >> 10), (unsigned)(total >> 10));
-        line(55, message, TEXT);
+        line(56, message, UI_TEXT);
     } else {
-        line(55, "Files: unavailable", MUTED);
+        line(56, "Files unavailable", UI_MUTED);
     }
     snprintf(message, sizeof(message), "Firmware: %" PRIu32 " B", image.image_len);
-    line(67, message, TEXT);
+    line(71, message, UI_TEXT);
     snprintf(message, sizeof(message), "Free RAM: %u B", free_heap);
-    line(79, message, TEXT);
+    line(86, message, UI_TEXT);
     snprintf(message, sizeof(message), "Minimum free RAM: %u B", minimum);
-    line(91, message, TEXT);
+    line(101, message, UI_TEXT);
     snprintf(message, sizeof(message), "Largest RAM block: %u B", largest);
-    line(103, message, TEXT);
-    line(121, "Both: back", MUTED);
+    line(116, message, UI_TEXT);
     ESP_LOGI(TAG, "SYSTEM app=%s image=%" PRIu32 " flash=%" PRIu32 "/%" PRIu32 " files=%u/%u",
              app ? app->label : "unknown", image.image_len, configured, physical, (unsigned)free_bytes, (unsigned)total);
 }
@@ -327,11 +329,11 @@ static void render_builtin(void *context, bool new_view)
 {
     const shell_t *shell = context;
     static const char *const titles[] = {
-        "TinyPC", "Text input", "Finish input", "URL suggestions", "Recent input", "Submitted", "Settings", "", "System info",
+        "TinyPC", "Text input", "Finish input", "URL suggestions", "Recent input", "Submitted", "Settings", "", "System info", "Controls",
     };
     if (new_view) {
-        ESP_ERROR_CHECK(display_fill(0, 25, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 25, BG));
-        header(shell->view == SETTING_EDIT ? settings_items[shell->setting] : titles[shell->view]);
+        ui_clear();
+        ui_title(shell->view == SETTING_EDIT ? settings_items[shell->setting] : titles[shell->view]);
     }
 
     switch (shell->view) {
@@ -342,14 +344,13 @@ static void render_builtin(void *context, bool new_view)
         break;
     case EDITOR_MENU:
         draw_list(editor_items, shell->masked ? URL_SUGGESTIONS : EDITOR_ITEM_COUNT, shell->editor_choice);
-        line(121, "L: down   R: up   Hold: select", MUTED);
         break;
     case URL_LIST:
     case HISTORY_LIST: {
         const char *items[INPUT_HISTORY_COUNT];
         unsigned count = shell->view == URL_LIST ? shell->suggestion_count : input_history_size(&input_options.history);
         if (count == 0) {
-            line(40, shell->view == URL_LIST ? "No suggestions for this text" : "No recent submissions", MUTED);
+            line(40, shell->view == URL_LIST ? "No URL suggestions" : "No recent submissions", UI_MUTED);
         }
         for (unsigned item = 0; item < count; ++item) {
             items[item] = shell->view == URL_LIST ? input_options.suggestions[item] : input_options.history.entries[item];
@@ -357,7 +358,6 @@ static void render_builtin(void *context, bool new_view)
         if (count) {
             draw_list(items, count, shell->list_choice);
         }
-        line(121, "L/R: move   Hold: use   Both: back", MUTED);
         break;
     }
     case SUBMITTED:
@@ -371,6 +371,9 @@ static void render_builtin(void *context, bool new_view)
         break;
     case SYSTEM_INFO:
         draw_system_info();
+        break;
+    case CONTROLS:
+        draw_controls(shell->controls_page);
         break;
     }
 }
@@ -492,8 +495,13 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
         if (both) {
             shell->view = HOME;
         } else if (select_event(event)) {
-            shell->preview = shell->setting == BRIGHTNESS ? shell->brightness : shell->timeout_index;
-            shell->view = SETTING_EDIT;
+            if (shell->setting == SHOW_CONTROLS) {
+                shell->controls_page = 0;
+                shell->view = CONTROLS;
+            } else {
+                shell->preview = shell->setting == BRIGHTNESS ? shell->brightness : shell->timeout_index;
+                shell->view = SETTING_EDIT;
+            }
         } else {
             shell->setting = move_choice(shell->setting, event, SETTINGS_COUNT);
         }
@@ -535,6 +543,13 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
     case SYSTEM_INFO:
         if (both) {
             shell->view = HOME;
+        }
+        break;
+    case CONTROLS:
+        if (both) {
+            shell->view = event == BUTTON_EVENT_BOTH_TAP ? SETTINGS : HOME;
+        } else {
+            shell->controls_page = move_choice(shell->controls_page, event, CONTROL_PAGES);
         }
         break;
     }
@@ -590,7 +605,7 @@ enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
 #ifdef CONFIG_TINYPC_NETWORKING
 static void render_home_status(bool force)
 {
-    enum { X = 130 };
+    enum { X = 104 };
     static char last[19];
     static const char *const wifi[] = {"Wi-Fi off", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi OK"};
     struct tm local;
@@ -604,22 +619,18 @@ static void render_home_status(bool force)
         return;
     }
     strcpy(last, status);
-    ESP_ERROR_CHECK(display_fill(X, 8, BOARD_LCD_WIDTH - X, 10, PANEL));
-    ESP_ERROR_CHECK(display_text(X, 9, status, ACCENT, PANEL));
+    ui_line(X, 4, BOARD_LCD_WIDTH - X - MARGIN, status, UI_ACCENT, UI_BG);
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     ESP_LOGI(TAG, "HOME_STATUS %s", status);
 #endif
 }
 #endif
 
-static void render_home(const shell_t *shell, bool new_page)
+static void render_home(const shell_t *shell, bool new_page, unsigned previous)
 {
     if (new_page) {
-        ESP_ERROR_CHECK(display_fill(0, 25, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - 25, BG));
-        header("TinyPC");
-        line(103, "L: down   R: up   Hold: open", MUTED);
-        line(113, "Both tap: screen off", MUTED);
-        line(123, "Both hold 1.4s: power off", MUTED);
+        ui_clear();
+        ui_title("TinyPC");
     }
 #ifdef CONFIG_TINYPC_NETWORKING
     render_home_status(new_page);
@@ -627,7 +638,9 @@ static void render_home(const shell_t *shell, bool new_page)
     unsigned first = (shell->home_choice / MENU_ROWS) * MENU_ROWS;
     for (unsigned row = 0; row < MENU_ROWS; ++row) {
         unsigned index = first + row;
-        draw_menu_row(row, index < APP_COUNT ? apps[index]->name : NULL, index == shell->home_choice);
+        if (new_page || previous / MENU_ROWS != first / MENU_ROWS || index == previous || index == shell->home_choice) {
+            draw_menu_row(row, index < APP_COUNT ? apps[index]->name : NULL, index == shell->home_choice);
+        }
     }
 }
 
@@ -655,7 +668,7 @@ static void route_input(shell_t *shell, button_event_t event)
             unsigned previous = shell->home_choice;
             shell->home_choice = move_choice(shell->home_choice, event, APP_COUNT);
             if (shell->home_choice != previous) {
-                render_home(shell, false);
+                render_home(shell, false, previous);
                 ESP_LOGI(TAG, "HOME_SELECTION %s", apps[shell->home_choice]->name);
             }
         }
@@ -669,7 +682,7 @@ static void route_input(shell_t *shell, button_event_t event)
         }
         shell->active_app = NULL;
         shell->view = HOME;
-        render_home(shell, true);
+        render_home(shell, true, shell->home_choice);
         log_view(shell);
     } else if (action == APP_REDRAW || action == APP_REDRAW_PAGE) {
         app->draw(shell, action == APP_REDRAW_PAGE);
@@ -707,6 +720,17 @@ void app_main(void)
     assert(shell.home_choice == 1);
     route_input(&shell, BUTTON_EVENT_RIGHT_HOLD);
     assert(shell.view == SETTINGS && shell.active_app);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.view == CONTROLS && shell.controls_page == 0);
+    route_input(&shell, BUTTON_EVENT_RIGHT_TAP);
+    assert(shell.controls_page == CONTROL_PAGES - 1);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    assert(shell.controls_page == 0);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    assert(shell.view == SETTINGS && shell.setting == SHOW_CONTROLS);
+    ESP_LOGI(TAG, "CONTROLS_NAVIGATION_PASS");
     route_input(&shell, BUTTON_EVENT_BOTH_TAP);
     route_input(&shell, BUTTON_EVENT_LEFT_TAP);
     route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
@@ -726,7 +750,7 @@ void app_main(void)
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     wifi_test_start();
 #endif
-    render_home(&shell, true);
+    render_home(&shell, true, shell.home_choice);
     log_view(&shell);
 
     bool screen_asleep = false;

@@ -11,7 +11,7 @@
 static const char *TAG = "wifi-test";
 static const char *const prefix = "TinyPC-Test-";
 
-void web_test_run(void);
+void web_test_run(bool local_fixtures);
 
 static bool read_line(char *buffer, size_t capacity)
 {
@@ -128,7 +128,14 @@ static void fixture(void *context)
     ESP_LOGI(TAG, "FIXTURE_READY");
     if (read_line(input, sizeof(input))) {
         wifi_service_snapshot(&snapshot);
-        if (strcmp(input, "cleanup") == 0 && snapshot.saved_count == 1 &&
+        if (strcmp(input, "existing") == 0) {
+            if (wait_status(WIFI_STATUS_CONNECTED, 20000)) {
+                ESP_LOGI(TAG, "EXISTING_WIFI_PASS");
+                web_test_run(false);
+            } else {
+                ESP_LOGW(TAG, "EXISTING_WIFI_UNAVAILABLE");
+            }
+        } else if (strcmp(input, "cleanup") == 0 && snapshot.saved_count == 1 &&
             strncmp(snapshot.saved[0].ssid, prefix, strlen(prefix)) == 0) {
             if (wait_status(WIFI_STATUS_CONNECTED, 20000)) {
                 ESP_LOGI(TAG, "RECONNECT_AFTER_RESET_PASS");
@@ -152,7 +159,7 @@ static void fixture(void *context)
         } else if (snapshot.saved_count == 0 && snapshot.status == WIFI_STATUS_OFF &&
                    strncmp(input, prefix, strlen(prefix)) == 0 && read_line(password, sizeof(password))) {
             if (exercise(&snapshot, input, password)) {
-                web_test_run();
+                web_test_run(true);
             } else {
                 wifi_service_enable(false);
             }
