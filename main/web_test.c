@@ -67,6 +67,32 @@ static bool rejects_certificate(web_document_t *doc, const char *url, const char
     return false;
 }
 
+static bool search_fixture(web_search_results_t *results)
+{
+    static const char html[] =
+        "<form><select><option>Country A</option></select><a class='result-link' href='https://example.net/'>Fake</a>"
+        "<td class='result-snippet'>Settings body</td></form>"
+        "<a class='decoration result-link' href='//duckduckgo.com/l/?rut=x&amp;uddg=https%3A%2F%2Fexample.com%2Ftest%3Fa%3D1%252B2'>"
+        "ESP32 &amp; 한글</a><td class='result-snippet'><b>요약</b> here</td>"
+        "<a class='result-link' href='//duckduckgo.com/l/?uddg=javascript%3Abad()'>Bad result</a>"
+        "<td class='result-snippet'>Bad destination</td>";
+    html_reader_t reader;
+    html_search_init(&reader, results);
+    for (unsigned i = 0; i < sizeof(html) - 1; ++i) {
+        html_reader_read(&reader, html + i, 1, false);
+    }
+    const web_search_result_t *hit = &results->items[0];
+    if (results->count != 1 || results->blocked || strcmp(hit->title, "ESP32 & 한글") ||
+        strcmp(hit->snippet, "요약 here") || strcmp(hit->url, "https://example.com/test?a=1%2B2")) {
+        return false;
+    }
+    memset(results, 0, sizeof(*results));
+    html_search_init(&reader, results);
+    static const char challenge[] = "<form action='//duckduckgo.com/anomaly.js'><select><option>Korea</option></select></form>";
+    html_reader_read(&reader, challenge, sizeof(challenge) - 1, false);
+    return results->blocked && results->count == 0;
+}
+
 static void verify_image(web_document_t *doc, const char *url, const char *tag, const atomic_bool *cancelled)
 {
     char error[64] = {0};
@@ -147,13 +173,21 @@ void web_test_run(bool local_fixtures)
             ESP_LOGW(TAG, "MALFORMED_FIXTURE_MISSING %s", error);
         }
     }
+    free(doc->image.pixels);
+    free(doc);
     char search[WEB_URL_LIMIT + 1];
-    if (web_search_url("tiny pc", search) && web_fetch(doc, search, &cancelled, error) && doc->link_count && doc->body[0]) {
-        ESP_LOGI(TAG, "PUBLIC_SEARCH_PASS links=%u", doc->link_count);
+    web_search_results_t *results = calloc(1, sizeof(*results));
+    bool valid = results && search_fixture(results);
+    if (!valid) {
+        ESP_LOGE(TAG, "FAIL structured search fixture");
+    } else if (web_search_url("ESP32", search) && web_search_fetch(results, search, &cancelled, error) &&
+               results->count && results->items[0].title[0] && results->items[0].snippet[0] &&
+               strncmp(results->items[0].url, "https://", 8) == 0) {
+        ESP_LOGI(TAG, "PUBLIC_SEARCH_PASS results=%u title=%u snippet=%u", results->count,
+                 (unsigned)strlen(results->items[0].title), (unsigned)strlen(results->items[0].snippet));
     } else {
         ESP_LOGW(TAG, "PUBLIC_SEARCH_MISSING %s", error);
     }
-    free(doc->image.pixels);
-    free(doc);
+    free(results);
     ESP_LOGI(TAG, "WEB_FIXTURE_FINISHED");
 }

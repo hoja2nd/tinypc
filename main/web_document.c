@@ -1,10 +1,13 @@
 #include "web_document.h"
+#include "web_fetch.h"
 
 #include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+enum { CAPTURE_NONE, CAPTURE_TITLE, CAPTURE_SNIPPET };
 
 static void append(char *text, size_t *length, size_t limit, const char *bytes, size_t count)
 {
@@ -17,6 +20,17 @@ static void append(char *text, size_t *length, size_t limit, const char *bytes, 
 
 static void text_bytes(html_reader_t *reader, const char *bytes, size_t size)
 {
+    if (reader->search) {
+        if (!reader->in_form && !reader->in_select && reader->search->count < WEB_SEARCH_LIMIT) {
+            web_search_result_t *item = &reader->search->items[reader->search->count];
+            if (reader->capture == CAPTURE_TITLE) {
+                append(item->title, &reader->title_size, WEB_TITLE_LIMIT, bytes, size);
+            } else if (reader->capture == CAPTURE_SNIPPET) {
+                append(item->snippet, &reader->body_size, WEB_SNIPPET_LIMIT, bytes, size);
+            }
+        }
+        return;
+    }
     web_document_t *doc = reader->document;
     if (reader->title) {
         append(doc->title, &reader->title_size, WEB_TITLE_LIMIT, bytes, size);
@@ -35,6 +49,18 @@ static void text_bytes(html_reader_t *reader, const char *bytes, size_t size)
 static void space(html_reader_t *reader, char byte)
 {
     if ((!reader->title && reader->head) || reader->suppress[0]) {
+        return;
+    }
+    if (reader->search) {
+        if (reader->capture && reader->search->count < WEB_SEARCH_LIMIT) {
+            web_search_result_t *item = &reader->search->items[reader->search->count];
+            bool title = reader->capture == CAPTURE_TITLE;
+            size_t size = title ? reader->title_size : reader->body_size;
+            const char *value = title ? item->title : item->snippet;
+            if (size && value[size - 1] != ' ') {
+                text_bytes(reader, " ", 1);
+            }
+        }
         return;
     }
     const char *value = reader->title ? reader->document->title : reader->document->body;
@@ -99,16 +125,9 @@ static size_t decode_entity(const char *name, char value[4])
     return 0;
 }
 
-static void start_link(html_reader_t *reader, const char *attrs, bool image)
+static const char *attribute(const char *attrs, const char *wanted, size_t *length)
 {
-    web_document_t *doc = reader->document;
-    if (!image) {
-        reader->link = -1;
-    }
-    unsigned *count = image ? &doc->image_count : &doc->link_count;
-    if (*count == (image ? WEB_INLINE_IMAGES : WEB_LINK_LIMIT)) {
-        return;
-    }
+    size_t wanted_length = strlen(wanted);
     while (*attrs) {
         while (isspace((unsigned char)*attrs) || *attrs == '/') {
             ++attrs;
@@ -118,8 +137,6 @@ static void start_link(html_reader_t *reader, const char *attrs, bool image)
             ++attrs;
         }
         size_t attr_length = attrs - name;
-        bool href = image ? attr_length == 3 && strncasecmp(name, "src", 3) == 0 :
-                            attr_length == 4 && strncasecmp(name, "href", 4) == 0;
         while (isspace((unsigned char)*attrs)) {
             ++attrs;
         }
@@ -139,30 +156,130 @@ static void start_link(html_reader_t *reader, const char *attrs, bool image)
         if (quote && *attrs == quote) {
             ++attrs;
         }
-        if (!href || !size || size > WEB_URL_LIMIT || *start == '#') {
-            continue;
+        if (attr_length == wanted_length && strncasecmp(name, wanted, attr_length) == 0) {
+            *length = size;
+            return start;
         }
-        if (image && ((size >= 5 && strncasecmp(start, "data:", 5) == 0) ||
-                      (size >= 5 && strncasecmp(start, "blob:", 5) == 0))) {
-            continue;
+    }
+    *length = 0;
+    return NULL;
+}
+
+static void start_link(html_reader_t *reader, const char *attrs, bool image)
+{
+    web_document_t *doc = reader->document;
+    if (!image) {
+        reader->link = -1;
+    }
+    unsigned *count = image ? &doc->image_count : &doc->link_count;
+    size_t size;
+    const char *start = attribute(attrs, image ? "src" : "href", &size);
+    if (*count == (image ? WEB_INLINE_IMAGES : WEB_LINK_LIMIT) || !size || size > WEB_URL_LIMIT ||
+        *start == '#' || (image && size >= 5 &&
+        (strncasecmp(start, "data:", 5) == 0 || strncasecmp(start, "blob:", 5) == 0))) {
+        return;
+    }
+    unsigned index = (*count)++;
+    web_link_t *link = image ? &doc->images[index] : &doc->links[index];
+    size_t target = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (size - i >= 5 && memcmp(start + i, "&amp;", 5) == 0) {
+            link->href[target++] = '&';
+            i += 4;
+        } else {
+            link->href[target++] = start[i];
         }
-        unsigned index = (*count)++;
-        web_link_t *link = image ? &doc->images[index] : &doc->links[index];
-        size_t target = 0;
-        for (size_t i = 0; i < size; ++i) {
-            if (size - i >= 5 && memcmp(start + i, "&amp;", 5) == 0) {
-                link->href[target++] = '&';
-                i += 4;
-            } else {
-                link->href[target++] = start[i];
+    }
+    link->href[target] = '\0';
+    if (!image) {
+        reader->link = index;
+        reader->label_size = 0;
+    }
+}
+
+static bool class_contains(const char *value, size_t length, const char *token)
+{
+    size_t token_length = strlen(token);
+    for (size_t index = 0; index + token_length <= length; ++index) {
+        if ((index == 0 || isspace((unsigned char)value[index - 1])) &&
+            memcmp(value + index, token, token_length) == 0 &&
+            (index + token_length == length || isspace((unsigned char)value[index + token_length]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void trim_field(char *text, size_t size)
+{
+    while (size && text[size - 1] == ' ') {
+        --size;
+    }
+    if (size && (unsigned char)text[size - 1] >= 0x80) {
+        size_t lead = size - 1;
+        while (lead && ((unsigned char)text[lead] & 0xc0) == 0x80) {
+            --lead;
+        }
+        unsigned char byte = text[lead];
+        unsigned bytes = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+        if (size - lead < bytes) {
+            size = lead;
+        }
+    }
+    text[size] = '\0';
+}
+
+static void search_tag(html_reader_t *reader, const char *tag, const char *attrs, bool closing)
+{
+    web_search_results_t *results = reader->search;
+    if (strcmp(tag, "form") == 0) {
+        reader->in_form = !closing;
+        if (!closing) {
+            size_t length;
+            const char *action = attribute(attrs, "action", &length);
+            for (size_t index = 0; index + 7 <= length; ++index) {
+                if (memcmp(action + index, "anomaly", 7) == 0) {
+                    results->blocked = true;
+                }
             }
         }
-        link->href[target] = '\0';
-        if (!image) {
-            reader->link = index;
-            reader->label_size = 0;
+        return;
+    }
+    if (strcmp(tag, "select") == 0) {
+        reader->in_select = !closing;
+        return;
+    }
+    if (reader->in_form || reader->in_select || results->count >= WEB_SEARCH_LIMIT) {
+        return;
+    }
+    web_search_result_t *item = &results->items[results->count];
+    if (closing) {
+        if (reader->capture == CAPTURE_TITLE && strcmp(tag, "a") == 0) {
+            trim_field(item->title, reader->title_size);
+            reader->capture = CAPTURE_NONE;
+        } else if (reader->capture == CAPTURE_SNIPPET && strcmp(tag, "td") == 0) {
+            trim_field(item->snippet, reader->body_size);
+            if (item->title[0] && item->snippet[0] && item->url[0]) {
+                ++results->count;
+            }
+            reader->capture = CAPTURE_NONE;
         }
         return;
+    }
+    size_t length;
+    const char *class = attribute(attrs, "class", &length);
+    if (class_contains(class, length, "anomaly-modal") || class_contains(class, length, "challenge-form")) {
+        results->blocked = true;
+    }
+    if (strcmp(tag, "a") == 0 && class_contains(class, length, "result-link")) {
+        const char *href = attribute(attrs, "href", &length);
+        *item = (web_search_result_t){0};
+        reader->title_size = reader->body_size = 0;
+        reader->capture = !reader->overflow && href && web_result_url(href, length, item->url) ?
+                          CAPTURE_TITLE : CAPTURE_NONE;
+    } else if (strcmp(tag, "td") == 0 && item->title[0] && !item->snippet[0] &&
+               class_contains(class, length, "result-snippet")) {
+        reader->capture = CAPTURE_SNIPPET;
     }
 }
 
@@ -192,6 +309,8 @@ static void tag_end(html_reader_t *reader)
         if (!closing) {
             strcpy(reader->suppress, tag);
         }
+    } else if (reader->search) {
+        search_tag(reader, tag, name + size, closing);
     } else if (strcmp(tag, "head") == 0) {
         reader->head = !closing;
     } else if (strcmp(tag, "body") == 0 && !closing) {
@@ -217,6 +336,11 @@ static void tag_end(html_reader_t *reader)
 void html_reader_init(html_reader_t *reader, web_document_t *document)
 {
     *reader = (html_reader_t){.document = document, .link = -1};
+}
+
+void html_search_init(html_reader_t *reader, web_search_results_t *results)
+{
+    *reader = (html_reader_t){.search = results, .link = -1};
 }
 
 static void html_byte(html_reader_t *reader, char byte)

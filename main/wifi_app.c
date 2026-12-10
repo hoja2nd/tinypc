@@ -9,16 +9,19 @@
 #include "wifi_service.h"
 
 enum { MARGIN = UI_MARGIN, BODY_WIDTH = BOARD_LCD_WIDTH - 2 * MARGIN, NETWORK_ROWS = 3, MENU_COUNT = 4 };
-typedef enum { MENU, NEARBY, SAVED, NETWORK, PASSWORD, PASSWORD_CONFIRM, FORGET_CONFIRM } page_t;
+typedef enum { MENU, NEARBY, SAVED, NETWORK, PASSWORD, PASSWORD_CONFIRM, FORGET_CONFIRM, DISCARD_DRAFT } page_t;
 
 static page_t page;
 static page_t origin;
 static page_t drawn_page;
 static unsigned selection;
 static wifi_network_t network;
+static wifi_network_t password_target;
 static wifi_snapshot_t snapshot;
 static text_editor_t password;
 static const char *notice;
+static page_t discard_origin;
+static bool discard_closes;
 
 static void wipe_password(void)
 {
@@ -181,6 +184,12 @@ static void draw(void *context, bool new_page)
         draw_menu(labels, 2);
         break;
     }
+    case DISCARD_DRAFT: {
+        ui_title("Password draft");
+        const char *labels[] = {"Keep draft", "Discard draft"};
+        draw_menu(labels, 2);
+        break;
+    }
     }
     const char *status = notice ? notice : snapshot.notice ? snapshot.notice : wifi_service_status_label(snapshot.status);
     if (*status) {
@@ -196,9 +205,26 @@ static unsigned item_count(void)
     case SAVED: return snapshot.saved_count;
     case NETWORK: return selected_saved() ? 3 : 1;
     case PASSWORD_CONFIRM: return 3;
-    case FORGET_CONFIRM: return 2;
+    case FORGET_CONFIRM:
+    case DISCARD_DRAFT: return 2;
     default: return 0;
     }
+}
+
+static void open_password(void)
+{
+    if (!same_network(&password_target)) {
+        wipe_password();
+        password_target = network;
+    }
+    page_to(PASSWORD);
+}
+
+static void confirm_discard(bool close_app)
+{
+    discard_origin = page;
+    discard_closes = close_app;
+    page_to(DISCARD_DRAFT);
 }
 
 static void connect_selected(bool with_password)
@@ -213,9 +239,10 @@ static void connect_selected(bool with_password)
         esp_err_t result = wifi_service_connect(&network, NULL);
         page_to(MENU);
         report(result);
+    } else if (password.length && !same_network(&password_target)) {
+        confirm_discard(false);
     } else {
-        wipe_password();
-        page_to(PASSWORD);
+        open_password();
     }
 }
 
@@ -285,6 +312,7 @@ static void select_item(void)
         }
         break;
     case PASSWORD:
+    case DISCARD_DRAFT:
         break;
     }
 }
@@ -295,6 +323,8 @@ static app_action_t input(void *context, button_event_t event)
         text_input_action_t action = text_editor_handle(&password, event);
         if (action == TEXT_INPUT_FINISH) {
             page_to(PASSWORD_CONFIRM);
+        } else if (action == TEXT_INPUT_BACK) {
+            page_to(NETWORK);
         } else if (action == TEXT_INPUT_FULL) {
             notice = "Password is full";
         } else if (action == TEXT_INPUT_KEEP) {
@@ -305,7 +335,24 @@ static app_action_t input(void *context, button_event_t event)
         return APP_REDRAW;
     }
 
+    if (page == DISCARD_DRAFT && (event == BUTTON_EVENT_BOTH_TAP || event == BUTTON_EVENT_BOTH_HOLD ||
+                                event == BUTTON_EVENT_LEFT_HOLD || event == BUTTON_EVENT_RIGHT_HOLD)) {
+        if (selection == 1 && (event == BUTTON_EVENT_LEFT_HOLD || event == BUTTON_EVENT_RIGHT_HOLD)) {
+            wipe_password();
+            if (discard_closes) {
+                return APP_CLOSE;
+            }
+            open_password();
+        } else {
+            page_to(discard_origin);
+        }
+        return APP_REDRAW;
+    }
     if (event == BUTTON_EVENT_BOTH_HOLD || (event == BUTTON_EVENT_BOTH_TAP && page == MENU)) {
+        if (password.length) {
+            confirm_discard(true);
+            return APP_REDRAW;
+        }
         return APP_CLOSE;
     }
     if (event == BUTTON_EVENT_BOTH_TAP) {

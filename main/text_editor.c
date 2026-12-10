@@ -6,26 +6,28 @@
 static const char lower[] = "abcdefghijklmnopqrstuvwxyz";
 static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const char symbols[] = "0123456789.,!?@#$%&*+-=/:_";
-static const char extra[] = "\"'()<>[]{}\\^`|;~";
+static const char full_symbols[] = "0123456789.,!?@#$%&*+-=/:_" "\"'()<>[]{}\\^`|;~";
 
 enum { ALPHABET_SIZE = sizeof(lower) - 1 };
 _Static_assert(sizeof(lower) == sizeof(upper) && sizeof(lower) == sizeof(symbols), "same group size");
 
 static const char *alphabet(const text_editor_t *editor)
 {
-    if (editor->extra_symbols) {
-        return extra;
+    if (editor->mode == TEXT_SYMBOLS) {
+        return editor->ascii_symbols ? full_symbols : symbols;
     }
-    if (editor->symbols) {
-        return symbols;
-    }
-    return editor->uppercase ? upper : lower;
+    return editor->mode == TEXT_UPPER ? upper : lower;
+}
+
+static unsigned candidate_count(const text_editor_t *editor)
+{
+    return editor->mode == TEXT_SYMBOLS && editor->ascii_symbols ? sizeof(full_symbols) - 1 : ALPHABET_SIZE;
 }
 
 static void reset_candidates(text_editor_t *editor)
 {
     editor->first = 0;
-    editor->count = editor->extra_symbols ? sizeof(extra) - 1 : ALPHABET_SIZE;
+    editor->count = candidate_count(editor);
 }
 
 void text_editor_start(text_editor_t *editor)
@@ -38,7 +40,7 @@ void text_editor_start_ascii(text_editor_t *editor, uint16_t limit)
 {
     text_editor_start(editor);
     editor->limit = limit < TEXT_EDITOR_LIMIT ? limit : TEXT_EDITOR_LIMIT;
-    editor->allow_extra_symbols = true;
+    editor->ascii_symbols = true;
 }
 
 bool text_editor_set(text_editor_t *editor, const char *value)
@@ -94,7 +96,7 @@ uint8_t text_editor_left_count(const text_editor_t *editor)
 
 bool text_editor_is_root(const text_editor_t *editor)
 {
-    return editor->count == (editor->extra_symbols ? sizeof(extra) - 1 : ALPHABET_SIZE);
+    return editor->count == candidate_count(editor);
 }
 
 static bool append(text_editor_t *editor, char value)
@@ -137,29 +139,33 @@ void text_editor_undo(text_editor_t *editor)
     }
 }
 
-void text_editor_toggle_symbols(text_editor_t *editor)
+const char *text_editor_mode_name(text_mode_t mode)
 {
-    if (editor->extra_symbols) {
-        editor->extra_symbols = false;
-        editor->symbols = false;
-    } else if (editor->symbols && editor->allow_extra_symbols) {
-        editor->extra_symbols = true;
-    } else {
-        editor->symbols = !editor->symbols;
-    }
-    reset_candidates(editor);
+    static const char *const labels[] = {"Lowercase", "Uppercase", "Numbers and symbols"};
+    return labels[mode];
 }
 
-void text_editor_toggle_case(text_editor_t *editor)
+void text_editor_set_mode(text_editor_t *editor, text_mode_t mode)
 {
-    editor->uppercase = !editor->uppercase;
-    editor->symbols = false;
-    editor->extra_symbols = false;
+    editor->mode = mode;
     reset_candidates(editor);
 }
 
 text_input_action_t text_editor_handle(text_editor_t *editor, button_event_t event)
 {
+    if (editor->mode_menu) {
+        if (event == BUTTON_EVENT_LEFT_TAP || event == BUTTON_EVENT_RIGHT_TAP) {
+            editor->mode_choice = (editor->mode_choice + (event == BUTTON_EVENT_LEFT_TAP ? 1 : TEXT_MODE_COUNT - 1)) % TEXT_MODE_COUNT;
+        } else if (event == BUTTON_EVENT_LEFT_HOLD || event == BUTTON_EVENT_RIGHT_HOLD) {
+            text_editor_set_mode(editor, editor->mode_choice);
+            editor->mode_menu = false;
+        } else if (event == BUTTON_EVENT_BOTH_TAP) {
+            editor->mode_menu = false;
+        } else {
+            return TEXT_INPUT_KEEP;
+        }
+        return TEXT_INPUT_REDRAW;
+    }
     switch (event) {
     case BUTTON_EVENT_PRESS:
         editor->can_finish_on_hold = text_editor_is_root(editor);
@@ -193,10 +199,14 @@ text_input_action_t text_editor_handle(text_editor_t *editor, button_event_t eve
     case BUTTON_EVENT_RIGHT_HOLD:
         return text_editor_space(editor) ? TEXT_INPUT_REDRAW : TEXT_INPUT_FULL;
     case BUTTON_EVENT_BOTH_TAP:
-        text_editor_toggle_symbols(editor);
-        return TEXT_INPUT_REDRAW;
+        editor->can_finish_on_hold = false;
+        editor->delete_on_release = false;
+        return TEXT_INPUT_BACK;
     case BUTTON_EVENT_BOTH_HOLD:
-        text_editor_toggle_case(editor);
+        editor->can_finish_on_hold = false;
+        editor->delete_on_release = false;
+        editor->mode_choice = editor->mode;
+        editor->mode_menu = true;
         return TEXT_INPUT_REDRAW;
     default:
         return TEXT_INPUT_KEEP;

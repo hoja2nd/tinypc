@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 #include "system_clock.h"
 #include "wifi_service.h"
+#include "web_app.h"
 
 static const char *TAG = "wifi-test";
 static const char *const prefix = "TinyPC-Test-";
@@ -128,7 +129,14 @@ static void fixture(void *context)
     ESP_LOGI(TAG, "FIXTURE_READY");
     if (read_line(input, sizeof(input))) {
         wifi_service_snapshot(&snapshot);
-        if (strcmp(input, "existing") == 0) {
+        if (strcmp(input, "search-ui") == 0) {
+            ESP_LOGI(TAG, "SEARCH_UI_UART_READY");
+            while (read_line(input, sizeof(input))) {
+                if (!web_app_test_queue_query(input)) {
+                    break;
+                }
+            }
+        } else if (strcmp(input, "existing") == 0) {
             if (wait_status(WIFI_STATUS_CONNECTED, 20000)) {
                 ESP_LOGI(TAG, "EXISTING_WIFI_PASS");
                 web_test_run(false);

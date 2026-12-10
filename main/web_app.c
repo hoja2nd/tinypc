@@ -17,9 +17,9 @@
 #include "web_fetch.h"
 
 enum { WIDTH = BOARD_LCD_WIDTH - 16, LIST_LIMIT = 6, MENU_ROWS = 5, PAGE_ROWS = 6 };
-typedef enum { MENU, ADDRESS, SEARCH, LOADING, PAGE, LINKS, HISTORY, FAVORITES } view_t;
-typedef enum { NEW_PAGE, BACK_PAGE, CURRENT_PAGE } navigation_t;
-typedef enum { OPEN_URL, FIND_ON_WEB, READ, GO_BACK, RELOAD, SHOW_LINKS, SHOW_HISTORY, SHOW_FAVORITES, TOGGLE_FAVORITE, ITEMS } item_t;
+typedef enum { MENU, ADDRESS, SEARCH, LOADING, PAGE, LINKS, HISTORY, FAVORITES, RESULTS, DISCARD_DRAFTS } view_t;
+typedef enum { NEW_PAGE, BACK_PAGE, CURRENT_PAGE, SEARCH_REQUEST, RESULT_TARGET } navigation_t;
+typedef enum { OPEN_URL, FIND_ON_WEB, READ, GO_BACK, RELOAD, SHOW_LINKS, SHOW_HISTORY, SHOW_FAVORITES, TOGGLE_FAVORITE, SHOW_RESULTS, ITEMS } item_t;
 
 typedef struct {
     unsigned count;
@@ -32,7 +32,10 @@ typedef struct {
     atomic_bool cancelled;
     navigation_t action;
     bool loaded;
-    web_document_t document;
+    union {
+        web_document_t document;
+        web_search_results_t results;
+    };
 } fetch_job_t;
 
 typedef struct {
@@ -40,14 +43,36 @@ typedef struct {
     urls_t favorites;
     urls_t back;
     fetch_job_t *current;
-    text_editor_t editor;
+    fetch_job_t *search;
+    text_editor_t editors[2];
+    bool draft_pending[2];
+    bool from_search;
     view_t view;
+    view_t loading_from;
     unsigned selected;
+    unsigned selected_result;
     size_t offset;
     char notice[64];
 } browser_t;
 
+#if CONFIG_TINYPC_NETWORK_TESTS
+static const char *const history_name = "web-history-test.v1";
+static const char *const test_queries[] = {"ESP32", "Minecraft", "Wikipedia"};
+static atomic_uint test_query;
+
+bool web_app_test_queue_query(const char *query)
+{
+    for (unsigned i = 0; i < sizeof(test_queries) / sizeof(test_queries[0]); ++i) {
+        if (strcmp(query, test_queries[i]) == 0) {
+            atomic_store(&test_query, i + 1);
+            return button_events_notify_app();
+        }
+    }
+    return false;
+}
+#else
 static const char *const history_name = "web-history.v1";
+#endif
 static const char *const favorites_name = "web-favorites.v1";
 static browser_t *browser;
 static fetch_job_t *running;
@@ -57,7 +82,9 @@ static portMUX_TYPE job_lock = portMUX_INITIALIZER_UNLOCKED;
 static void release_job(fetch_job_t *job)
 {
     if (job) {
-        free(job->document.image.pixels);
+        if (job->action != SEARCH_REQUEST) {
+            free(job->document.image.pixels);
+        }
         free(job);
     }
 }
@@ -116,7 +143,9 @@ static void fetch_task(void *context)
 {
     fetch_job_t *job = context;
     int64_t start = esp_timer_get_time();
-    job->loaded = web_fetch(&job->document, job->address, &job->cancelled, job->error);
+    job->loaded = job->action == SEARCH_REQUEST ?
+        web_search_fetch(&job->results, job->address, &job->cancelled, job->error) :
+        web_fetch(&job->document, job->address, &job->cancelled, job->error);
     unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     ESP_LOGI("web", "FETCH ok=%d ms=%lld heap=%u minimum=%u largest=%u", job->loaded,
              (long long)((esp_timer_get_time() - start) / 1000), (unsigned)heap_caps_get_free_size(caps),
@@ -178,6 +207,7 @@ static void begin(const char *address, navigation_t action)
         strcpy(browser->notice, "Out of memory");
         return;
     }
+    browser->loading_from = browser->view;
     view(LOADING);
 }
 
@@ -191,20 +221,44 @@ static void receive_page(void)
         return;
     }
     if (!job->loaded) {
-        view(MENU);
+        view(job->action == SEARCH_REQUEST ? SEARCH : job->action == RESULT_TARGET ? RESULTS : MENU);
         strcpy(browser->notice, job->error);
         release_job(job);
         return;
     }
+    if (job->action == SEARCH_REQUEST) {
+        release_job(browser->search);
+        browser->search = job;
+        browser->selected_result = 0;
+        view(RESULTS);
+#if CONFIG_TINYPC_NETWORK_TESTS
+        ESP_LOGI("web", "SEARCH_RESULTS_VIEW count=%u", job->results.count);
+        for (unsigned i = 0; i < job->results.count; ++i) {
+            const web_search_result_t *hit = &job->results.items[i];
+            const char *host = strstr(hit->url, "://") + 3;
+            ESP_LOGI("web", "SEARCH_HIT index=%u host=%.*s title=%u snippet=%u", i, (int)strcspn(host, "/?"), host,
+                     (unsigned)strlen(hit->title), (unsigned)strlen(hit->snippet));
+        }
+#endif
+        return;
+    }
     if (job->action == BACK_PAGE && browser->back.count) {
         remove_url(&browser->back, 0);
-    } else if (job->action == NEW_PAGE && browser->current && strcmp(browser->current->document.address, job->document.address)) {
+    } else if ((job->action == NEW_PAGE || job->action == RESULT_TARGET) && browser->current &&
+               strcmp(browser->current->document.address, job->document.address)) {
         push(&browser->back, browser->current->document.address, false);
     }
     release_job(browser->current);
     browser->current = job;
+    browser->from_search = job->action == RESULT_TARGET;
     browser->offset = 0;
     view(PAGE);
+#if CONFIG_TINYPC_NETWORK_TESTS
+    if (browser->from_search) {
+        ESP_LOGI("web", "SEARCH_TARGET_VIEW text=%u image=%d",
+                 (unsigned)strlen(job->document.body), job->document.image.pixels != NULL);
+    }
+#endif
     if (!browser->history.count || strcmp(browser->history.urls[0], job->document.address) != 0) {
         push(&browser->history, job->document.address, true);
         if (storage_replace(history_name, &browser->history, sizeof(browser->history)) != ESP_OK) {
@@ -217,6 +271,8 @@ static void open_browser(void *context)
 {
     browser = calloc(1, sizeof(*browser));
     if (browser) {
+        text_editor_start_ascii(&browser->editors[0], TEXT_EDITOR_LIMIT);
+        text_editor_start_ascii(&browser->editors[1], TEXT_EDITOR_LIMIT);
         read_list(&browser->history, history_name);
         read_list(&browser->favorites, favorites_name);
     }
@@ -227,6 +283,7 @@ static void close_browser(void *context)
     cancel_fetch();
     if (browser) {
         release_job(browser->current);
+        release_job(browser->search);
         free(browser);
         browser = NULL;
     }
@@ -241,6 +298,7 @@ static unsigned rows(void)
 {
     switch (browser->view) {
     case MENU: return ITEMS;
+    case DISCARD_DRAFTS: return 2;
     case LINKS:
         return browser->current ? browser->current->document.link_count + browser->current->document.image_count : 0;
     case HISTORY: return browser->history.count;
@@ -251,6 +309,9 @@ static unsigned rows(void)
 
 static const char *item(unsigned index)
 {
+    if (browser->view == DISCARD_DRAFTS) {
+        return index == 0 ? "Keep drafts" : "Discard drafts";
+    }
     if (browser->view == LINKS) {
         const web_document_t *doc = &browser->current->document;
         if (index >= doc->link_count) {
@@ -267,11 +328,33 @@ static const char *item(unsigned index)
         return browser->view == HISTORY ? browser->history.urls[index] : browser->favorites.urls[index];
     }
     static const char *const menu[] = {"Open URL", "Search", "Read current page", "Previous page", "Reload",
-                                      "Page links", "History", "Favorites", "Add favorite"};
+                                      "Page links", "History", "Favorites", "Add favorite", "Search results"};
     if (index == TOGGLE_FAVORITE && browser->current && url_index(&browser->favorites, browser->current->document.address) >= 0) {
         return "Remove favorite";
     }
     return menu[index];
+}
+
+static void draw_results(void)
+{
+    const web_search_results_t *results = &browser->search->results;
+    const web_search_result_t *item = &results->items[browser->selected_result];
+    char position[24];
+    snprintf(position, sizeof(position), "%u/%u", browser->selected_result + 1, results->count);
+    ui_line(192, 4, 40, position, UI_MUTED, UI_BG);
+    const char *cursor = item->title;
+    for (unsigned i = 0; i < 2; ++i) {
+        ESP_ERROR_CHECK(display_ui_line(8, 28 + 16 * i, WIDTH, &cursor, UI_TEXT, UI_BG));
+    }
+    cursor = item->snippet;
+    for (unsigned i = 0; i < 3; ++i) {
+        ESP_ERROR_CHECK(display_ui_line(8, 65 + 16 * i, WIDTH, &cursor, UI_MUTED, UI_BG));
+    }
+    const char *host = strstr(item->url, "://") + 3;
+    char domain[39];
+    size_t length = strcspn(host, "/?");
+    snprintf(domain, sizeof(domain), "%.*s", (int)(length < sizeof(domain) ? length : sizeof(domain) - 1), host);
+    line(117, browser->notice[0] ? browser->notice : domain, UI_ACCENT, UI_BG);
 }
 
 static void draw(void *context, bool new_page)
@@ -284,7 +367,8 @@ static void draw(void *context, bool new_page)
         return;
     }
     receive_page();
-    static const char *const titles[] = {"Web", "Open URL", "Search", "Loading", "Page", "Page links", "History", "Favorites"};
+    static const char *const titles[] = {"Web", "Open URL", "Search", "Loading", "Page", "Page links",
+                                        "History", "Favorites", "Search results", "Unsent drafts"};
     view_t mode = browser->view;
     bool changed = new_page || mode != drawn_view;
     drawn_view = mode;
@@ -303,7 +387,20 @@ static void draw(void *context, bool new_page)
         ui_title(title);
     }
     if (mode == ADDRESS || mode == SEARCH) {
-        text_editor_draw(&browser->editor, false, browser->notice[0] ? browser->notice : NULL);
+#if CONFIG_TINYPC_NETWORK_TESTS
+        if (mode == SEARCH) {
+            unsigned query = atomic_exchange(&test_query, 0);
+            if (query) {
+                bool loaded = text_editor_set(&browser->editors[1], test_queries[query - 1]);
+                ESP_LOGI("web", "SEARCH_PREFILL_%s", loaded ? "PASS" : "FAIL");
+            }
+        }
+#endif
+        text_editor_draw(&browser->editors[mode == SEARCH], false, browser->notice[0] ? browser->notice : NULL);
+        return;
+    }
+    if (mode == RESULTS) {
+        draw_results();
         return;
     }
     if (mode == PAGE) {
@@ -394,8 +491,14 @@ static void choose(void)
     switch ((item_t)selection) {
     case OPEN_URL:
     case FIND_ON_WEB:
-        text_editor_start_ascii(&browser->editor, TEXT_EDITOR_LIMIT);
         view(selection == OPEN_URL ? ADDRESS : SEARCH);
+        break;
+    case SHOW_RESULTS:
+        if (browser->search) {
+            view(RESULTS);
+        } else {
+            strcpy(browser->notice, "No search results");
+        }
         break;
     case GO_BACK:
         if (browser->back.count) {
@@ -426,20 +529,29 @@ static void choose(void)
 
 static app_action_t edit(button_event_t event)
 {
-    if (event == BUTTON_EVENT_BOTH_HOLD) {
+    bool query = browser->view == SEARCH;
+    text_editor_t *editor = &browser->editors[query];
+    text_input_action_t result = text_editor_handle(editor, event);
+    if (result == TEXT_INPUT_BACK) {
+        browser->draft_pending[query] = editor->length != 0;
         view(MENU);
         return APP_REDRAW_PAGE;
     }
-    text_input_action_t result = text_editor_handle(&browser->editor, event);
     if (result == TEXT_INPUT_FINISH) {
         char address[WEB_URL_LIMIT + 1];
-        bool valid = browser->view == ADDRESS ? web_resolve(NULL, browser->editor.text, address) :
-                     web_search_url(browser->editor.text, address);
+        bool valid = query ? web_search_url(editor->text, address) : web_resolve(NULL, editor->text, address);
         if (valid) {
-            begin(address, NEW_PAGE);
+            begin(address, query ? SEARCH_REQUEST : NEW_PAGE);
+            if (browser->view == LOADING) {
+                browser->draft_pending[query] = false;
+            }
         } else {
             strcpy(browser->notice, "Check the URL or search text");
         }
+    } else if (result == TEXT_INPUT_FULL) {
+        strcpy(browser->notice, "Text is full");
+    } else if (result == TEXT_INPUT_REDRAW) {
+        browser->notice[0] = '\0';
     }
     return result == TEXT_INPUT_KEEP ? APP_KEEP : APP_REDRAW;
 }
@@ -479,18 +591,41 @@ static app_action_t input(void *context, button_event_t event)
     }
     if (back) {
         if (mode == MENU) {
+            if (browser->draft_pending[0] || browser->draft_pending[1]) {
+                view(DISCARD_DRAFTS);
+                return APP_REDRAW_PAGE;
+            }
             return APP_CLOSE;
         }
         if (mode == LOADING) {
             cancel_fetch();
+            view(browser->loading_from);
+        } else {
+            view(mode == LINKS ? PAGE : mode == PAGE && browser->from_search ? RESULTS : MENU);
         }
-        view(mode == LINKS ? PAGE : MENU);
         return APP_REDRAW_PAGE;
     }
     if (mode == LOADING || (!move && !select)) {
         return APP_KEEP;
     }
-    if (mode == PAGE) {
+    if (mode == DISCARD_DRAFTS) {
+        if (move) {
+            browser->selected ^= 1;
+        } else if (browser->selected == 1) {
+            return APP_CLOSE;
+        } else {
+            view(MENU);
+        }
+    } else if (mode == RESULTS) {
+        const web_search_results_t *results = &browser->search->results;
+        unsigned count = results->count;
+        if (move) {
+            browser->selected_result = (browser->selected_result + (event == BUTTON_EVENT_LEFT_TAP ? 1 : count - 1)) % count;
+            browser->notice[0] = '\0';
+        } else {
+            begin(results->items[browser->selected_result].url, RESULT_TARGET);
+        }
+    } else if (mode == PAGE) {
         if (browser->current->document.image.pixels) {
             return APP_KEEP;
         }

@@ -75,6 +75,7 @@ struct Game {
     Page painted_page = Page::menu;
     size_t painted_moves = 0;
     unsigned painted_promotion = 0;
+    int painted_focus = -1;
     const char *painted_notice = nullptr;
 };
 
@@ -288,6 +289,24 @@ void caption(int y, const char *message, uint16_t ink = UI_TEXT)
     ui_line(side_x, y, side_width, message, ink, UI_BG);
 }
 
+void focus_caption(Game &state)
+{
+    char location[8] = {
+        static_cast<char>('A' + state.focus % 8), static_cast<char>('1' + state.focus / 8), '\0',
+    };
+    if (state.page == Page::target) {
+        location[5] = location[0];
+        location[6] = location[1];
+        location[0] = 'A' + state.source % 8;
+        location[1] = '1' + state.source / 8;
+        location[2] = ' ';
+        location[3] = '>';
+        location[4] = ' ';
+    }
+    caption(99, location, focus_square);
+    state.painted_focus = state.focus;
+}
+
 char piece_ink(int type, int x, int y)
 {
     return x >= 1 && x <= 14 && y >= 1 && y <= 14 ? chess_pieces[type][y - 1][x - 1] : '.';
@@ -297,23 +316,29 @@ uint16_t tile_pixel(uint16_t paper, uint8_t appearance, int x, int y)
 {
     const int piece = appearance & 0x0f;
     const bool occupied = piece != static_cast<int>(chess::Piece::NONE);
-    if (x == 0 || x == 15 || y == 0 || y == 15) {
+    int edge = std::min(std::min(x, 15 - x), std::min(y, 15 - y));
+    if (edge < 2) {
         if (appearance & focus_border) {
-            return focus_square;
+            return edge == 0 ? 0x10a2 : focus_square;
         }
         if (appearance & source_border) {
-            return UI_ACCENT;
+            return edge == 0 ? 0x10a2 : UI_ACCENT;
         }
         if (appearance & check_border) {
             return check_square;
         }
     }
+    if (appearance & focus_border) {
+        paper = 0x9a87;
+    } else if (appearance & source_border) {
+        paper = 0x4c0d;
+    }
     if (appearance & legal_dot) {
         const int dx = x - (occupied ? 12 : 7);
         const int dy = y - (occupied ? 3 : 7);
         const int distance = dx * dx + dy * dy;
-        if (distance <= 4) {
-            return occupied && distance <= 1 ? UI_ACCENT : 0x1b29;
+        if (distance <= 5) {
+            return distance <= 2 ? 0xfff3 : 0x1225;
         }
     }
     if (!occupied) {
@@ -541,14 +566,19 @@ void chess_app_draw(void *context, bool new_page)
         state.board_painted = false;
     }
     draw_board(state);
+    const bool show_focus = state.page == Page::piece || state.page == Page::target;
     if (!first_board && state.page == state.painted_page && state.record.size() == state.painted_moves &&
         state.promotion == state.painted_promotion && state.notice == state.painted_notice) {
+        if (show_focus && state.focus != state.painted_focus) {
+            focus_caption(state);
+        }
         return;
     }
     state.painted_page = state.page;
     state.painted_moves = state.record.size();
     state.painted_promotion = state.promotion;
     state.painted_notice = state.notice;
+    state.painted_focus = -1;
     ESP_ERROR_CHECK(display_fill(side_x, 0, side_width, 135, UI_BG));
 
     const bool white = state.board.sideToMove() == Color::WHITE;
@@ -584,6 +614,9 @@ void chess_app_draw(void *context, bool new_page)
         char moves[13];
         std::snprintf(moves, sizeof(moves), "Moves %u", static_cast<unsigned>(state.record.size() - 1));
         caption(79, moves, UI_MUTED);
+    }
+    if (show_focus) {
+        focus_caption(state);
     }
     if (state.notice) {
         const char *notice = state.notice;

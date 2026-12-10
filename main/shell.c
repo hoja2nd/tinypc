@@ -53,6 +53,9 @@ typedef struct {
     unsigned suggestion_count;
     unsigned controls_page;
     bool masked;
+    bool keep_draft;
+    bool draft_masked;
+    view_t editor_parent;
     setting_t setting;
     uint8_t brightness;
     uint8_t timeout_index;
@@ -66,6 +69,7 @@ typedef struct {
 static const char *TAG = "shell";
 #ifdef CONFIG_TINYPC_PLATFORM_TESTS
 void platform_test_run(uint8_t brightness);
+void quickdraw_rank_test(void);
 #endif
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
 void wifi_test_start(void);
@@ -260,11 +264,11 @@ static void draw_setting_edit(const shell_t *shell)
 static const char *const controls[][6] = {
     {"Navigation", "Tap left  Down / next", "Tap right  Up / previous", "Hold either  Open / select", "Tap both  Back", NULL},
     {"Home and power", "Tap both  Screen off", "Any button  Screen on", "Hold both 1.4 s  Power off", "Release both for deep sleep", "Right button  Wake"},
-    {"Text input", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Switch symbols", "Hold both  Change case"},
-    {"Finish text", "Start at the full group", "Hold left 1.4 s  Finish", "Release early  Delete", "Web: hold both to exit", NULL},
+    {"Text input", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Back; keeps draft", "Hold both  Input modes"},
+    {"Finish text", "Start at the full group", "Hold left 1.4 s  Finish", "Release early  Delete", "Hold either to select a mode", NULL},
     {"Settings", "Tap left/right  Adjust", "Hold either  Save", "Tap both  Cancel edit", "Hold both  Return home", NULL},
     {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
-    {"Quickdraw", "Tap left/right  Change mode", "Hold either  Start round", "Left button  Fire", "Both buttons  Leave duel", NULL},
+    {"Quickdraw", "Tap left/right  Change tab", "Hold either  Start duel", "Left button  Fire", "Both buttons  Back", NULL},
     {"Web and EasyMsg", "Web: tap left/right to scroll", "Web: hold either for links", "EasyMsg: hold for info", "Both buttons  Back", NULL},
 };
 enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
@@ -406,9 +410,15 @@ static app_action_t use_editor(shell_t *shell, button_event_t event)
     if (action == TEXT_INPUT_FULL) {
         shell->notice = "Text is full";
     }
+    if (action == TEXT_INPUT_BACK) {
+        shell->view = shell->editor_parent;
+        shell->keep_draft = shell->view == HOME;
+        return shell->keep_draft ? APP_CLOSE : APP_REDRAW_PAGE;
+    }
     if (!shell->masked) {
-        ESP_LOGI(TAG, "EDITOR mode=%s length=%u candidates=%u", shell->editor.symbols ? "symbols" :
-                 (shell->editor.uppercase ? "upper" : "lower"), shell->editor.length, shell->editor.count);
+        static const char *const modes[] = {"lower", "upper", "symbols"};
+        ESP_LOGI(TAG, "EDITOR mode=%s length=%u candidates=%u menu=%d", modes[shell->editor.mode],
+                 shell->editor.length, shell->editor.count, shell->editor.mode_menu);
     }
     if (action == TEXT_INPUT_FINISH) {
         shell->editor_choice = 0;
@@ -433,6 +443,7 @@ static void editor_menu_select(shell_t *shell)
         break;
     case KEEP_EDITING:
         shell->view = EDITOR;
+        shell->editor_parent = EDITOR_MENU;
         break;
     case CANCEL_INPUT:
         shell->view = HOME;
@@ -450,6 +461,7 @@ static void editor_menu_select(shell_t *shell)
     case PASSWORD_MODE:
         shell->masked = true;
         shell->view = EDITOR;
+        shell->editor_parent = EDITOR_MENU;
         break;
     }
 }
@@ -469,8 +481,10 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
         shell->editor_choice = move_choice(shell->editor_choice, event, shell->masked ? URL_SUGGESTIONS : EDITOR_ITEM_COUNT);
         if (event == BUTTON_EVENT_BOTH_TAP) {
             shell->view = EDITOR;
+            shell->editor_parent = EDITOR_MENU;
         } else if (event == BUTTON_EVENT_BOTH_HOLD) {
             shell->view = HOME;
+            shell->keep_draft = true;
         } else if (select_event(event)) {
             editor_menu_select(shell);
         }
@@ -484,6 +498,7 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
             const char *choice = shell->view == URL_LIST ? input_options.suggestions[shell->list_choice] :
                 input_options.history.entries[shell->list_choice];
             if (text_editor_set(&shell->editor, choice)) {
+                shell->editor_parent = shell->view;
                 shell->view = EDITOR;
             }
         } else {
@@ -563,14 +578,21 @@ static void open_editor(void *context)
 {
     shell_t *shell = context;
     shell->view = EDITOR;
-    shell->masked = false;
-    text_editor_start(&shell->editor);
+    shell->editor_parent = HOME;
+    shell->masked = shell->keep_draft && shell->draft_masked;
+    if (!shell->keep_draft) {
+        text_editor_start(&shell->editor);
+    }
+    shell->keep_draft = false;
 }
 
 static void close_editor(void *context)
 {
     shell_t *shell = context;
-    text_editor_start(&shell->editor);
+    shell->draft_masked = shell->keep_draft && shell->masked;
+    if (!shell->keep_draft) {
+        text_editor_start(&shell->editor);
+    }
     shell->masked = false;
 }
 
@@ -711,6 +733,7 @@ void app_main(void)
     ESP_ERROR_CHECK(display_set_brightness(shell.brightness));
 #ifdef CONFIG_TINYPC_PLATFORM_TESTS
     platform_test_run(shell.brightness);
+    quickdraw_rank_test();
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     web_test_display();
     easymsg_test_packets();
@@ -738,6 +761,17 @@ void app_main(void)
     route_input(&shell, BUTTON_EVENT_BOTH_HOLD);
     assert(shell.view == HOME && !shell.active_app);
     shell.home_choice = 0;
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.view == EDITOR);
+    assert(text_editor_set(&shell.editor, "kept"));
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    assert(shell.view == HOME && shell.keep_draft);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.view == EDITOR && strcmp(shell.editor.text, "kept") == 0);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    shell.keep_draft = false;
+    close_editor(&shell);
+    ESP_LOGI(TAG, "EDITOR_HOME_DRAFT_PASS");
     ESP_LOGI(TAG, "APP_REGISTRY_PASS");
 #endif
     ESP_ERROR_CHECK(button_events_start());

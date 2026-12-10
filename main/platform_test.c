@@ -57,7 +57,7 @@ static void test_text(void)
         assert(text_editor_pick(&editor, false));
     }
     assert(strcmp(editor.text, "a") == 0);
-    text_editor_toggle_symbols(&editor);
+    text_editor_set_mode(&editor, TEXT_SYMBOLS);
     for (unsigned index = 0; index < 5; ++index) {
         assert(text_editor_pick(&editor, false));
     }
@@ -86,6 +86,15 @@ static void test_text(void)
     assert(text_editor_handle(&editor, BUTTON_EVENT_RELEASE) == TEXT_INPUT_REDRAW);
     assert(strcmp(editor.text, "a") == 0);
     ESP_LOGI(TAG, "EDITOR_FINISH_KEEPS_TEXT_PASS");
+    assert(text_editor_handle(&editor, BUTTON_EVENT_BOTH_HOLD) == TEXT_INPUT_REDRAW && editor.mode_menu);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_BOTH_EXTENDED) == TEXT_INPUT_KEEP);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_RELEASE) == TEXT_INPUT_KEEP);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_RIGHT_TAP) == TEXT_INPUT_REDRAW);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_RIGHT_HOLD) == TEXT_INPUT_REDRAW);
+    assert(editor.mode == TEXT_UPPER && !editor.mode_menu && strcmp(editor.text, "a") == 0);
+    assert(text_editor_handle(&editor, BUTTON_EVENT_BOTH_TAP) == TEXT_INPUT_BACK);
+    assert(strcmp(editor.text, "a") == 0);
+    ESP_LOGI(TAG, "EDITOR_CHORD_MODE_AND_DRAFT_PASS");
 
     static char suggestions[URL_SUGGESTION_COUNT][TEXT_EDITOR_LIMIT + 1];
     assert(input_url_suggestions("ht", suggestions) == 2 && strcmp(suggestions[0], "https://") == 0);

@@ -7,4 +7,4 @@ typedef enum {
 } duel_pose_t;
 
 void quickdraw_landscape(int x, int y, int width, int height);
-void quickdraw_fighter(bool rival, bool outlaw, duel_pose_t pose);
+void quickdraw_fighter(bool rival, unsigned opponent, duel_pose_t pose);

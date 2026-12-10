@@ -122,7 +122,7 @@ bool web_resolve(const char *base, const char *target, char address[WEB_URL_LIMI
 
 bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
 {
-    static const char prefix[] = "https://lite.duckduckgo.com/lite/?q=";
+    static const char prefix[] = "https://lite.duckduckgo.com/lite/?kl=kr-kr&q=";
     static const char hex[] = "0123456789ABCDEF";
     if (!*query) {
         return false;
@@ -145,6 +145,86 @@ bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
     }
     address[length] = '\0';
     return true;
+}
+
+static int hex_digit(unsigned char byte)
+{
+    if (byte >= '0' && byte <= '9') {
+        return byte - '0';
+    }
+    byte = tolower(byte);
+    return byte >= 'a' && byte <= 'f' ? byte - 'a' + 10 : -1;
+}
+
+bool web_result_url(const char *href, size_t length, char address[WEB_URL_LIMIT + 1])
+{
+    static const char *const wrappers[] = {
+        "/l/?", "//duckduckgo.com/l/?", "https://duckduckgo.com/l/?", "http://duckduckgo.com/l/?",
+        "//lite.duckduckgo.com/l/?", "https://lite.duckduckgo.com/l/?",
+    };
+    char url[WEB_URL_LIMIT + 1];
+    bool redirect_link = false;
+    for (unsigned i = 0; i < sizeof(wrappers) / sizeof(wrappers[0]); ++i) {
+        size_t prefix = strlen(wrappers[i]);
+        if (length >= prefix && strncasecmp(href, wrappers[i], prefix) == 0) {
+            href += prefix;
+            length -= prefix;
+            redirect_link = true;
+            break;
+        }
+    }
+    if (redirect_link) {
+        while (length && (length < 5 || memcmp(href, "uddg=", 5) != 0)) {
+            const char *separator = memchr(href, '&', length);
+            if (!separator) {
+                return false;
+            }
+            size_t consumed = separator - href + 1;
+            href += consumed;
+            length -= consumed;
+            if (length >= 4 && memcmp(href, "amp;", 4) == 0) {
+                href += 4;
+                length -= 4;
+            }
+        }
+        if (length <= 5) {
+            return false;
+        }
+        href += 5;
+        length -= 5;
+        const char *end = memchr(href, '&', length);
+        if (end) {
+            length = end - href;
+        }
+    }
+    size_t used = 0;
+    for (size_t index = 0; index < length; ++index) {
+        unsigned char byte = href[index];
+        if (redirect_link && byte == '%') {
+            if (index + 2 >= length) {
+                return false;
+            }
+            int high = hex_digit(href[index + 1]), low = hex_digit(href[index + 2]);
+            if (high < 0 || low < 0) {
+                return false;
+            }
+            byte = (high << 4) | low;
+            index += 2;
+        } else if (!redirect_link && length - index >= 5 && memcmp(href + index, "&amp;", 5) == 0) {
+            byte = '&';
+            index += 4;
+        }
+        if (used == WEB_URL_LIMIT || byte <= 32 || byte >= 127) {
+            return false;
+        }
+        url[used++] = byte;
+    }
+    url[used] = '\0';
+    if (strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "https://", 8) == 0) {
+        return web_resolve(NULL, url, address);
+    }
+    return !redirect_link && url[0] == '/' && url[1] == '/' &&
+           web_resolve("https://lite.duckduckgo.com/lite/", url, address);
 }
 
 typedef struct {
@@ -248,6 +328,13 @@ static int headers_done(http_parser *parser)
         store_header(response);
     }
     response->status = parser->status_code;
+    if (response->html.search && (response->plain || response->format)) {
+        response->error = "Search response is not HTML";
+    }
+    if (response->html.search && (response->status == 202 || response->status == 403 ||
+                                 response->status == 429 || response->status == 503)) {
+        response->error = "DuckDuckGo restricted access";
+    }
     if (response->format && parser->content_length != UINT64_MAX && parser->content_length > WEB_IMAGE_INPUT_LIMIT) {
         response->error = "Image exceeds 32 KiB limit";
     }
@@ -292,7 +379,10 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
     amount = length < amount ? length : amount;
     html_reader_read(&response->html, bytes, amount, response->plain);
     response->body_bytes += amount;
-    if (amount < length || response->html.document->clipped) {
+    if (response->html.search) {
+        response->done = amount < length || response->html.search->blocked ||
+                         response->html.search->count == WEB_SEARCH_LIMIT;
+    } else if (amount < length || response->html.document->clipped) {
         response->html.document->clipped = true;
         response->done = true;
     }
@@ -442,21 +532,32 @@ static const char *request(response_t *response, const char *address, int64_t de
     return within(deadline, cancelled) ? error : "Request timed out or cancelled";
 }
 
-bool web_fetch(web_document_t *document, const char *address, const atomic_bool *cancelled, char error[64])
+static bool fetch(web_document_t *document, web_search_results_t *search, const char *address,
+                  const atomic_bool *cancelled, char error[64])
 {
     if (wifi_service_status() != WIFI_STATUS_CONNECTED) {
         strcpy(error, "Connect to Wi-Fi first");
         return false;
     }
     int64_t deadline = esp_timer_get_time() + REQUEST_MS * 1000LL;
-    free(document->image.pixels);
-    memset(document, 0, sizeof(*document));
-    strcpy(document->address, address);
+    char search_address[WEB_URL_LIMIT + 1];
+    if (document) {
+        free(document->image.pixels);
+        memset(document, 0, sizeof(*document));
+    } else {
+        memset(search, 0, sizeof(*search));
+    }
+    char *current = document ? document->address : search_address;
+    strcpy(current, address);
     for (unsigned attempt = 0; attempt <= REDIRECT_LIMIT; ++attempt) {
         response_t response = {0};
-        html_reader_init(&response.html, document);
-        const char *failure = request(&response, document->address, deadline, cancelled);
-        if (!failure && response.format && response.status >= 200 && response.status < 300) {
+        if (document) {
+            html_reader_init(&response.html, document);
+        } else {
+            html_search_init(&response.html, search);
+        }
+        const char *failure = request(&response, current, deadline, cancelled);
+        if (document && !failure && response.format && response.status >= 200 && response.status < 300) {
             failure = web_image_decode(&document->image, response.format, response.encoded, response.body_bytes, cancelled);
         }
         free(response.encoded);
@@ -469,19 +570,33 @@ bool web_fetch(web_document_t *document, const char *address, const atomic_bool 
                 snprintf(error, 64, "HTTP status %u", response.status);
                 return false;
             }
+            if (search && (search->blocked || search->count == 0)) {
+                strcpy(error, search->blocked ? "DuckDuckGo challenge" : "No search results");
+                return false;
+            }
             return true;
         }
         char next[WEB_URL_LIMIT + 1];
-        if (!web_resolve(document->address, response.location, next)) {
+        if (!web_resolve(current, response.location, next)) {
             strcpy(error, "Unsupported redirect address");
             return false;
         }
-        if (strncasecmp(document->address, "https://", 8) == 0 && strncasecmp(next, "https://", 8) != 0) {
+        if (strncasecmp(current, "https://", 8) == 0 && strncasecmp(next, "https://", 8) != 0) {
             strcpy(error, "HTTPS downgrade redirect blocked");
             return false;
         }
-        strcpy(document->address, next);
+        strcpy(current, next);
     }
     strcpy(error, "Redirect limit reached");
     return false;
+}
+
+bool web_fetch(web_document_t *document, const char *address, const atomic_bool *cancelled, char error[64])
+{
+    return fetch(document, NULL, address, cancelled, error);
+}
+
+bool web_search_fetch(web_search_results_t *results, const char *address, const atomic_bool *cancelled, char error[64])
+{
+    return fetch(NULL, results, address, cancelled, error);
 }
