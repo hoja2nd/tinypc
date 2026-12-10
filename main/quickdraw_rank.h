@@ -22,6 +22,7 @@ typedef struct {
     uint32_t wins;
     uint32_t discovered;
     uint32_t pending;
+    uint32_t fastest_plus_one;
 } duel_record_t;
 
 unsigned duel_opponent_at(unsigned slot);
@@ -30,5 +31,6 @@ const char *duel_rank_name(unsigned level);
 bool duel_shot_wins(int64_t reaction_us, int64_t rival_us);
 void duel_record_start(duel_record_t *record, unsigned opponent);
 void duel_record_finish(duel_record_t *record, bool won);
+void duel_record_reaction(duel_record_t *record, int64_t reaction_us);
 esp_err_t duel_record_load(duel_record_t *record, const char *file);
 esp_err_t duel_record_save(const duel_record_t *record, const char *file);

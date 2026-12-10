@@ -107,6 +107,9 @@ static void finish_round(outcome_t outcome, int64_t reaction, int64_t now)
     round_state.reaction_us = reaction;
     round_state.result_at = now;
     round_state.armed = false;
+    if (outcome != EARLY && round_state.shot_us) {
+        duel_record_reaction(&round_state.record, reaction);
+    }
     duel_record_finish(&round_state.record, outcome == WON);
 }
 
@@ -374,7 +377,7 @@ static void draw_tabs(void)
         uint16_t color = i == panel ? RUST : DUSK;
         int x = 3 + i * 79;
         ESP_ERROR_CHECK(display_fill(x, 114, 76, 20, color));
-        ui_line(x + 22, 116, 32, labels[i], SAND, color);
+        ui_line(x + 18, 116, 44, ui_tr(labels[i]), SAND, color);
     }
 }
 
@@ -382,21 +385,31 @@ static void draw_panel(const round_t *round)
 {
     ui_clear();
     if (panel == RECORD) {
-        ui_line(8, 5, 224, "연승 기록", UI_ACCENT, UI_BG);
-        ui_line(8, 30, 224, duel_rank_name(duel_rank_at(round->record.streak)), UI_TEXT, UI_BG);
-        char stat[36];
-        snprintf(stat, sizeof(stat), "현재 연승 %" PRIu32, round->record.streak);
+        bool ko = ui_language() == UI_KOREAN;
+        ui_line(8, 5, 224, ui_tr("연승 기록"), UI_ACCENT, UI_BG);
+        char stat[64];
+        const char *best_rank = ui_tr(duel_rank_name(duel_rank_at(round->record.best)));
+        snprintf(stat, sizeof(stat), ko ? "%s (최고 %" PRIu32 "연승)" : "%s (best %" PRIu32 " wins)",
+                 best_rank, round->record.best);
+        ui_line(8, 30, 224, stat, UI_TEXT, UI_BG);
+        snprintf(stat, sizeof(stat), ko ? "현재 연승 %" PRIu32 : "Streak %" PRIu32, round->record.streak);
         ui_line(8, 51, 224, stat, UI_TEXT, UI_BG);
-        snprintf(stat, sizeof(stat), "최고 연승 %" PRIu32, round->record.best);
+        snprintf(stat, sizeof(stat), ko ? "누적 승리 %" PRIu32 : "Wins %" PRIu32, round->record.wins);
         ui_line(8, 71, 224, stat, UI_TEXT, UI_BG);
-        snprintf(stat, sizeof(stat), "누적 승리 %" PRIu32, round->record.wins);
+        if (round->record.fastest_plus_one) {
+            uint32_t us = round->record.fastest_plus_one - 1;
+            snprintf(stat, sizeof(stat), ko ? "최고 속도 %" PRIu32 ".%03" PRIu32 " ms" :
+                     "Fastest %" PRIu32 ".%03" PRIu32 " ms", us / 1000, us % 1000);
+        } else {
+            snprintf(stat, sizeof(stat), "%s --", ko ? "최고 속도" : "Fastest");
+        }
         ui_line(8, 91, 224, stat, UI_TEXT, UI_BG);
     } else {
-        ui_line(8, 5, 224, "희귀 상대 도감", UI_ACCENT, UI_BG);
+        ui_line(8, 5, 224, ui_tr("희귀 상대 도감"), UI_ACCENT, UI_BG);
         for (unsigned i = DUEL_RARE_FIRST; i < DUEL_OPPONENTS; ++i) {
             bool known = round->record.discovered & (1u << i);
             ui_line(8, 26 + (i - DUEL_RARE_FIRST) * 20, 224,
-                    known ? duel_opponents[i].name : "????", known ? UI_TEXT : UI_MUTED, UI_BG);
+                    known ? ui_tr(duel_opponents[i].name) : "????", known ? UI_TEXT : UI_MUTED, UI_BG);
         }
     }
     draw_tabs();
@@ -406,7 +419,16 @@ static void draw_score(const round_t *round)
 {
     quickdraw_landscape(0, 0, BOARD_LCD_WIDTH, 36);
     if (round->phase == READY || round->phase == LOADING || round->phase == PREPARING) {
-        ui_line(68, 8, 104, "마지막 종소리", SAND, DUSK);
+        ui_line(68, 8, 104, ui_tr("마지막 종소리"), SAND, DUSK);
+        return;
+    }
+    if (round->phase == COUNTDOWN) {
+        const char *rank = ui_tr(duel_rank_name(duel_rank_at(round->record.streak)));
+        char versus[64];
+        snprintf(versus, sizeof(versus), "%s (%s)", ui_language() == UI_KOREAN ? "플레이어" : "Player", rank);
+        ui_line(8, 1, 224, versus, SAND, DUSK);
+        snprintf(versus, sizeof(versus), "VS  %s", ui_tr(duel_opponents[round->opponent].name));
+        ui_line(8, 18, 224, versus, AMBER, DUSK);
         return;
     }
     ui_line(4, 2, 124, duel_opponents[round->opponent].name, SAND, DUSK);

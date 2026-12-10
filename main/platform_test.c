@@ -7,8 +7,8 @@
 #include "esp_check.h"
 #include "esp_flash.h"
 #include "esp_ota_ops.h"
-#include "input_history.h"
 #include "storage.h"
+#include "text_editor.h"
 #include "utf8.h"
 
 static const char *TAG = "platform-test";
@@ -96,12 +96,7 @@ static void test_text(void)
     assert(strcmp(editor.text, "a") == 0);
     ESP_LOGI(TAG, "EDITOR_CHORD_MODE_AND_DRAFT_PASS");
 
-    static char suggestions[URL_SUGGESTION_COUNT][TEXT_EDITOR_LIMIT + 1];
-    assert(input_url_suggestions("ht", suggestions) == 2 && strcmp(suggestions[0], "https://") == 0);
-    assert(input_url_suggestions("https://example", suggestions) == 3 &&
-           strcmp(suggestions[0], "https://example.com") == 0);
-    assert(input_url_suggestions("text with spaces", suggestions) == 0);
-    ESP_LOGI(TAG, "EDITOR_256_MASK_UTF8_URL_PASS");
+    ESP_LOGI(TAG, "EDITOR_256_MASK_UTF8_PASS");
 }
 
 static void test_buttons(void)

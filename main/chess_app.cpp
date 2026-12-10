@@ -286,7 +286,7 @@ bool resume(Game &state)
 
 void caption(int y, const char *message, uint16_t ink = UI_TEXT)
 {
-    ui_line(side_x, y, side_width, message, ink, UI_BG);
+    ui_line(side_x, y, side_width, ui_tr(message), ink, UI_BG);
 }
 
 void focus_caption(Game &state)
@@ -539,7 +539,7 @@ void chess_app_draw(void *context, bool new_page)
     if (!game) {
         ui_clear();
         ui_title("Chess");
-        ui_line(UI_MARGIN, 35, 224, "Low memory", UI_ACCENT, UI_BG);
+        ui_line(UI_MARGIN, 35, 224, ui_tr("Low memory"), UI_ACCENT, UI_BG);
         return;
     }
     Game &state = *game;
@@ -555,9 +555,9 @@ void chess_app_draw(void *context, bool new_page)
             ui_title("Chess");
         }
         for (unsigned item = 0; item < std::size(modes); ++item) {
-            ui_row(UI_MARGIN, 27 + item * 21, 224, 20, modes[item], item == state.menu);
+            ui_row(UI_MARGIN, 27 + item * 21, 224, 20, ui_tr(modes[item]), item == state.menu);
         }
-        ui_line(UI_MARGIN, 113, 224, state.notice ? state.notice : "", UI_ACCENT, UI_BG);
+        ui_line(UI_MARGIN, 113, 224, state.notice ? ui_tr(state.notice) : "", UI_ACCENT, UI_BG);
         return;
     }
     const bool first_board = new_page || !state.board_painted;
@@ -619,7 +619,7 @@ void chess_app_draw(void *context, bool new_page)
         focus_caption(state);
     }
     if (state.notice) {
-        const char *notice = state.notice;
+        const char *notice = ui_tr(state.notice);
         ESP_ERROR_CHECK(display_utf8_line(side_x, 116, side_width, &notice, UI_ACCENT, UI_BG));
     }
 }

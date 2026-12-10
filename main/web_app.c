@@ -19,8 +19,8 @@
 
 enum { WIDTH = BOARD_LCD_WIDTH - 16, MENU_ROWS = 5, BACK_LIMIT = 4 };
 typedef enum { MENU, SEARCH, COMPLETIONS, PRESETS, EDIT_PRESETS, EDIT_SITE, SITE_NAME, SITE_URL, MOVE_SITE,
-               DELETE_SITE, LOADING, PAGE, PAGE_ACTIONS, LINKS, RESULTS, DISCARD_DRAFT } view_t;
-typedef enum { OPEN_PAGE, FOLLOW_LINK, BACK_PAGE, RELOAD_PAGE, SEARCH_REQUEST, RESULT_TARGET } navigation_t;
+               DELETE_SITE, LOADING, PAGE, PAGE_ACTIONS, LINKS, RESULTS, DISCARD_DRAFT, SITE_HOME, SITE_SEARCH } view_t;
+typedef enum { OPEN_PAGE, FOLLOW_LINK, BACK_PAGE, RELOAD_PAGE, SEARCH_REQUEST, RESULT_TARGET, READ_PORTAL } navigation_t;
 typedef enum { ADD_SITE, RENAME_SITE, CHANGE_URL, SAVE_PAGE } edit_t;
 
 typedef struct {
@@ -48,15 +48,21 @@ typedef struct {
     fetch_job_t *search;
     text_editor_t search_input;
     text_editor_t site_input;
+    text_editor_t portal_input;
+    char portal_address[WEB_URL_LIMIT + 1];
+    web_site_t portal;
     web_preset_t draft_site;
     edit_t edit;
     bool draft_pending;
     bool site_pending;
+    bool portal_pending;
     bool presets_writable;
     bool reading;
     view_t view;
     view_t loading_from;
     view_t page_origin;
+    view_t portal_origin;
+    view_t results_origin;
     unsigned selected;
     unsigned selected_result;
     unsigned site_index;
@@ -191,7 +197,12 @@ static void receive_page(void)
         return;
     }
     if (job->action == SEARCH_REQUEST) {
-        browser->draft_pending = false;
+        browser->results_origin = browser->loading_from == SITE_SEARCH ? SITE_SEARCH : SEARCH;
+        if (browser->loading_from == SITE_SEARCH) {
+            browser->portal_pending = false;
+        } else {
+            browser->draft_pending = false;
+        }
         release_job(browser->search);
         browser->search = job;
         browser->selected_result = 0;
@@ -227,12 +238,23 @@ static void receive_page(void)
         browser->page_origin = browser->loading_from == COMPLETIONS ? SEARCH : browser->loading_from;
         if (browser->page_origin == SEARCH) {
             browser->draft_pending = false;
+        } else if (browser->page_origin == SITE_SEARCH) {
+            browser->portal_pending = false;
         }
     }
     release_job(browser->current);
     browser->current = job;
     browser->offset = offset < strlen(job->document.body) ? offset : 0;
-    view(PAGE);
+    web_site_t portal = job->action == OPEN_PAGE && browser->loading_from != SITE_SEARCH ?
+                        web_search_site(job->document.address) : WEB_SITE_NONE;
+    if (portal == WEB_SITE_NONE) {
+        view(PAGE);
+    } else {
+        browser->portal = portal;
+        browser->portal_origin = browser->page_origin;
+        strcpy(browser->portal_address, job->document.address);
+        view(SITE_HOME);
+    }
 #if CONFIG_TINYPC_NETWORK_TESTS
     if (job->action == RESULT_TARGET) {
         ESP_LOGI("web", "SEARCH_TARGET_VIEW text=%u image=%d",
@@ -249,6 +271,7 @@ static void open_browser(void *context)
     browser = calloc(1, sizeof(*browser));
     if (browser) {
         text_editor_start_ascii(&browser->search_input, TEXT_EDITOR_LIMIT);
+        text_editor_start_ascii(&browser->portal_input, TEXT_EDITOR_LIMIT);
         web_recent_load(&browser->visited, false);
         web_recent_load(&browser->queries, true);
         browser->presets_writable = web_presets_load(&browser->presets) == ESP_OK;
@@ -279,7 +302,7 @@ static unsigned completions(web_completion_t items[WEB_COMPLETION_LIMIT])
 static unsigned rows(void)
 {
     switch (browser->view) {
-    case MENU: case DELETE_SITE: case DISCARD_DRAFT: return 2;
+    case MENU: case DELETE_SITE: case DISCARD_DRAFT: case SITE_HOME: return 2;
     case PRESETS: case EDIT_PRESETS: return browser->presets.count + 1;
     case MOVE_SITE: return browser->presets.count;
     case EDIT_SITE: case PAGE_ACTIONS: return 4;
@@ -305,6 +328,16 @@ static unsigned move_preview(unsigned index)
     return from > to && index > to && index <= from ? index - 1 : index;
 }
 
+static const char *portal_title(void)
+{
+    return browser->portal == WEB_SITE_WIKIPEDIA ? "Wikipedia" : "DuckDuckGo Lite";
+}
+
+static const char *portal_search_label(void)
+{
+    return browser->portal == WEB_SITE_WIKIPEDIA ? "Search Wikipedia" : "Search DuckDuckGo";
+}
+
 static const char *item(unsigned index)
 {
     static const char *const menu[] = {"Search", "Presets"};
@@ -312,6 +345,7 @@ static const char *item(unsigned index)
     static const char *const actions[] = {"Page links", "Reading view", "Refresh", "Save to Presets"};
     switch (browser->view) {
     case MENU: return menu[index];
+    case SITE_HOME: return index == 0 ? portal_search_label() : "Read page";
     case EDIT_SITE: return edits[index];
     case PAGE_ACTIONS: return index == 1 && browser->reading ? "Show page title" : actions[index];
     case DELETE_SITE: return index == 0 ? "Keep site" : "Delete site";
@@ -369,12 +403,37 @@ static void draw_results(void)
     char domain[39];
     size_t length = strcspn(host, "/?");
     snprintf(domain, sizeof(domain), "%.*s", (int)(length < sizeof(domain) ? length : sizeof(domain) - 1), host);
-    line(117, browser->notice[0] ? browser->notice : domain, UI_ACCENT, UI_BG);
+    line(117, browser->notice[0] ? ui_tr(browser->notice) : domain, UI_ACCENT, UI_BG);
 }
 
 static unsigned page_lines(void)
 {
     return browser->reading ? 7 : 6;
+}
+
+static const char *next_body_line(const char *start, const char **visible_end)
+{
+    const char *end = display_ui_next_line(start, WIDTH);
+    if (end > start && end[-1] != '\n' && *end && *end != ' ' && *end != '\n') {
+        const char *word = end;
+        while (word > start && word[-1] != ' ') {
+            --word;
+        }
+        if (word > start) {
+            end = word;
+        }
+    }
+    if (visible_end) {
+        const char *last = end;
+        while (last > start && (last[-1] == ' ' || last[-1] == '\n')) {
+            --last;
+        }
+        *visible_end = last;
+    }
+    while (*end == ' ') {
+        ++end;
+    }
+    return end;
 }
 
 static void draw_page(void)
@@ -390,14 +449,21 @@ static void draw_page(void)
     const char *text = document->body + browser->offset;
     bool has_text = *text != '\0';
     if (!has_text) {
-        text = "No readable text";
+        text = ui_tr("No readable text");
     }
     int top = browser->reading ? 3 : 23;
     for (unsigned row = 0; row < page_lines(); ++row) {
-        ESP_ERROR_CHECK(display_ui_line(8, top + row * 16, WIDTH, &text, UI_TEXT, UI_BG));
+        char visible[WIDTH / 8 * 4 + 1];
+        const char *end;
+        const char *next = next_body_line(text, &end);
+        size_t size = end - text;
+        memcpy(visible, text, size);
+        visible[size] = '\0';
+        line(top + row * 16, visible, UI_TEXT, UI_BG);
+        text = next;
     }
     if (browser->notice[0] || document->clipped) {
-        line(119, browser->notice[0] ? browser->notice : "Page excerpt", UI_MUTED, UI_BG);
+        line(119, ui_tr(browser->notice[0] ? browser->notice : "Page excerpt"), UI_MUTED, UI_BG);
     } else if (has_text) {
         unsigned fill = WIDTH * (size_t)(text - document->body) / strlen(document->body);
         ESP_ERROR_CHECK(display_fill(UI_MARGIN, 128, WIDTH, 2, UI_PANEL));
@@ -420,7 +486,7 @@ static void draw(void *context, bool new_page)
     receive_page();
     static const char *const titles[] = {"Web", "Search", "Suggestions", "Presets", "Edit presets", "Edit site",
                                         "Site name", "Site URL", "Move site", "Delete site", "Loading", "Page",
-                                        "Page actions", "Page links", "Search results", "Unsent search"};
+                                        "Page actions", "Page links", "Search results", "Unsent search", "", ""};
     view_t mode = browser->view;
     bool changed = new_page || mode != drawn_view || (mode == PAGE && browser->reading != drawn_reading);
     drawn_view = mode;
@@ -428,14 +494,14 @@ static void draw(void *context, bool new_page)
     if (changed) {
         ui_clear();
         if (mode != PAGE) {
-            ui_title(titles[mode]);
+            ui_title(mode == SITE_HOME ? portal_title() : mode == SITE_SEARCH ? portal_search_label() : titles[mode]);
         } else if (!browser->reading || browser->current->document.image.pixels) {
             const web_document_t *doc = &browser->current->document;
-            line(4, doc->title[0] ? doc->title : doc->image.pixels ? "Image" : "Page", UI_TEXT, UI_BG);
+            line(4, doc->title[0] ? doc->title : ui_tr(doc->image.pixels ? "Image" : "Page"), UI_TEXT, UI_BG);
         }
     }
-    if (mode == SEARCH || mode == SITE_NAME || mode == SITE_URL) {
-        const char *notice = browser->notice[0] ? browser->notice : NULL;
+    if (mode == SEARCH || mode == SITE_NAME || mode == SITE_URL || mode == SITE_SEARCH) {
+        const char *notice = browser->notice[0] ? ui_tr(browser->notice) : NULL;
         if (mode == SEARCH) {
 #if CONFIG_TINYPC_NETWORK_TESTS
             unsigned query = atomic_exchange(&test_query, 0);
@@ -449,7 +515,9 @@ static void draw(void *context, bool new_page)
                 notice = items[0].label;
             }
         }
-        text_editor_draw(mode == SEARCH ? &browser->search_input : &browser->site_input, false, notice);
+        text_editor_t *editor = mode == SEARCH ? &browser->search_input :
+                                mode == SITE_SEARCH ? &browser->portal_input : &browser->site_input;
+        text_editor_draw(editor, false, notice);
         return;
     }
     if (mode == RESULTS) {
@@ -467,15 +535,18 @@ static void draw(void *context, bool new_page)
         ESP_ERROR_CHECK(display_fill(UI_MARGIN, 106, WIDTH, 29, UI_BG));
         for (unsigned row = 0; row < visible; ++row) {
             unsigned index = start + row;
-            ui_row(UI_MARGIN, 27 + row * 20, WIDTH, 19, index < count ? item(index) : NULL,
+            const char *label = index < count ? item(index) : NULL;
+            bool data = (mode == PRESETS && index < browser->presets.count) || (mode == EDIT_PRESETS && index > 0) ||
+                        mode == MOVE_SITE || mode == LINKS || (mode == COMPLETIONS && index > 0);
+            ui_row(UI_MARGIN, 27 + row * 20, WIDTH, 19, data ? label : ui_tr(label),
                    index < count && index == browser->selected);
         }
         if (!count) {
-            line(29, "No entries", UI_MUTED, UI_BG);
+            line(29, ui_tr("No entries"), UI_MUTED, UI_BG);
         }
     }
     if (browser->notice[0]) {
-        const char *notice = browser->notice;
+        const char *notice = ui_tr(browser->notice);
         ESP_ERROR_CHECK(display_utf8_line(8, 106, WIDTH, &notice, UI_ACCENT, UI_BG));
         if (*notice) {
             ESP_ERROR_CHECK(display_utf8_line(8, 118, WIDTH, &notice, UI_ACCENT, UI_BG));
@@ -632,6 +703,17 @@ static void choose(void)
     case MENU:
         view(selection == 0 ? SEARCH : PRESETS);
         break;
+    case SITE_HOME:
+        if (selection == 0) {
+            view(SITE_SEARCH);
+        } else if (browser->current && !strcmp(browser->current->document.address, browser->portal_address)) {
+            browser->page_origin = SITE_HOME;
+            browser->offset = 0;
+            view(PAGE);
+        } else {
+            begin(browser->portal_address, READ_PORTAL);
+        }
+        break;
     case COMPLETIONS: {
         if (selection == 0) {
             if (browser->search_input.length) {
@@ -730,12 +812,16 @@ static void choose(void)
 static app_action_t edit(button_event_t event)
 {
     view_t mode = browser->view;
-    text_editor_t *editor = mode == SEARCH ? &browser->search_input : &browser->site_input;
+    text_editor_t *editor = mode == SEARCH ? &browser->search_input :
+                            mode == SITE_SEARCH ? &browser->portal_input : &browser->site_input;
     text_input_action_t action = text_editor_handle(editor, event);
     if (action == TEXT_INPUT_BACK) {
         if (mode == SEARCH) {
             browser->draft_pending = editor->length != 0;
             view(MENU);
+        } else if (mode == SITE_SEARCH) {
+            browser->portal_pending = editor->length != 0;
+            view(SITE_HOME);
         } else {
             strcpy(mode == SITE_URL ? browser->draft_site.url : browser->draft_site.name, editor->text);
             browser->site_pending = true;
@@ -754,6 +840,13 @@ static app_action_t edit(button_event_t event)
                 view(COMPLETIONS);
             } else {
                 submit_search(editor->text, false);
+            }
+        } else if (mode == SITE_SEARCH) {
+            char address[WEB_URL_LIMIT + 1];
+            if (!web_site_search_url(browser->portal, editor->text, address)) {
+                strcpy(browser->notice, "Check the search text");
+            } else if (begin(address, browser->portal == WEB_SITE_DDG ? SEARCH_REQUEST : OPEN_PAGE)) {
+                web_recent_record(&browser->queries, editor->text, true);
             }
         } else if (mode == SITE_NAME) {
             if (!editor->length || strspn(editor->text, " ") == editor->length) {
@@ -787,8 +880,15 @@ static void scroll(bool down)
     unsigned step = page_lines() - 1;
     if (down) {
         const char *next = current;
+        const char *bottom = current;
+        for (unsigned i = 0; i < page_lines() && *bottom; ++i) {
+            bottom = next_body_line(bottom, NULL);
+        }
+        if (!*bottom) {
+            return;
+        }
         for (unsigned i = 0; i < step; ++i) {
-            const char *line_end = display_ui_next_line(next, WIDTH);
+            const char *line_end = next_body_line(next, NULL);
             if (!*line_end) {
                 break;
             }
@@ -798,7 +898,7 @@ static void scroll(bool down)
     } else {
         const char *previous[7] = {0};
         unsigned read = 0;
-        for (const char *start = body; start < current; start = display_ui_next_line(start, WIDTH)) {
+        for (const char *start = body; start < current; start = next_body_line(start, NULL)) {
             previous[read++ % step] = start;
         }
         browser->offset = read < step ? 0 : previous[(read - step) % step] - body;
@@ -809,7 +909,7 @@ static app_action_t back(void)
 {
     switch (browser->view) {
     case MENU:
-        if (!browser->draft_pending && !browser->site_pending) {
+        if (!browser->draft_pending && !browser->site_pending && !browser->portal_pending) {
             return APP_CLOSE;
         }
         view(DISCARD_DRAFT);
@@ -828,7 +928,9 @@ static app_action_t back(void)
         }
         break;
     case LINKS: case PAGE_ACTIONS: view(PAGE); break;
-    case COMPLETIONS: case RESULTS: view(SEARCH); break;
+    case COMPLETIONS: view(SEARCH); break;
+    case RESULTS: view(browser->results_origin); break;
+    case SITE_HOME: view(browser->portal_origin); break;
     case EDIT_PRESETS: view(PRESETS); break;
     case EDIT_SITE: case MOVE_SITE: view(EDIT_PRESETS); break;
     case DELETE_SITE: view(EDIT_SITE); break;
@@ -846,7 +948,7 @@ static app_action_t input(void *context, button_event_t event)
         return go_back ? APP_CLOSE : APP_KEEP;
     }
     view_t mode = browser->view;
-    if (mode == SEARCH || mode == SITE_NAME || mode == SITE_URL) {
+    if (mode == SEARCH || mode == SITE_NAME || mode == SITE_URL || mode == SITE_SEARCH) {
         return edit(event);
     }
     if (go_back) {
@@ -861,6 +963,8 @@ static app_action_t input(void *context, button_event_t event)
         }
         if (browser->draft_pending) {
             view(SEARCH);
+        } else if (browser->portal_pending) {
+            view(SITE_SEARCH);
         } else {
             browser->site_index = browser->draft_index;
             start_site_edit(browser->edit);
@@ -957,6 +1061,21 @@ void web_app_test_menu(void)
     input(NULL, BUTTON_EVENT_LEFT_HOLD);
     assert(browser->view == EDIT_PRESETS && browser->presets.count == 1 &&
            !strcmp(browser->presets.entries[0].name, "Example"));
+    browser->portal = WEB_SITE_WIKIPEDIA;
+    browser->portal_origin = PRESETS;
+    view(SITE_HOME);
+    assert(rows() == 2 && !strcmp(item(0), "Search Wikipedia"));
+    input(NULL, BUTTON_EVENT_LEFT_HOLD);
+    assert(browser->view == SITE_SEARCH && text_editor_set(&browser->portal_input, "ESP32"));
+    input(NULL, BUTTON_EVENT_BOTH_TAP);
+    assert(browser->view == SITE_HOME && !strcmp(browser->portal_input.text, "ESP32"));
+    input(NULL, BUTTON_EVENT_BOTH_TAP);
+    assert(browser->view == PRESETS);
+    const char sentence[] = "This first short line ends comfortably before wrapping.";
+    const char *visible_end;
+    const char *next = next_body_line(sentence, &visible_end);
+    assert(next > sentence && next[-1] == ' ' && *next != ' ' && visible_end == next - 1);
+    ESP_LOGI("web-test", "SITE_SEARCH_ENTRY_AND_WORD_WRAP_PASS");
     ESP_ERROR_CHECK(web_presets_save(original));
     free(original);
     close_browser(NULL);

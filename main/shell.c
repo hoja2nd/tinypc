@@ -17,12 +17,10 @@
 #include "esp_ota_ops.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
-#include "input_history.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "quickdraw.h"
 #include "storage.h"
-#include "text_editor.h"
 #include "ui.h"
 #ifdef CONFIG_TINYPC_NETWORKING
 #include "easymsg_app.h"
@@ -37,8 +35,8 @@ enum {
     DEFAULT_BRIGHTNESS = 100, MIN_BRIGHTNESS = 10, BRIGHTNESS_STEP = 10,
 };
 
-typedef enum { HOME, EDITOR, EDITOR_MENU, URL_LIST, HISTORY_LIST, SUBMITTED, SETTINGS, SETTING_EDIT, SYSTEM_INFO, CONTROLS } view_t;
-typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SHOW_CONTROLS, SETTINGS_COUNT } setting_t;
+typedef enum { HOME, SETTINGS, SETTING_EDIT, SYSTEM_INFO, CONTROLS } view_t;
+typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SHOW_CONTROLS, LANGUAGE, SETTINGS_COUNT } setting_t;
 
 static const uint16_t timeout_seconds[] = {0, 15, 30, 60, 120, 300};
 enum { TIMEOUT_COUNT = sizeof(timeout_seconds) / sizeof(timeout_seconds[0]) };
@@ -47,21 +45,12 @@ typedef struct {
     view_t view;
     const app_t *active_app;
     unsigned home_choice;
-    unsigned editor_choice;
-    unsigned list_choice;
-    unsigned result_page;
-    unsigned suggestion_count;
     unsigned controls_page;
-    bool masked;
-    bool keep_draft;
-    bool draft_masked;
-    view_t editor_parent;
     setting_t setting;
     uint8_t brightness;
     uint8_t timeout_index;
     uint8_t preview;
     const char *notice;
-    text_editor_t editor;
     nvs_handle_t settings;
     bool storage_ready;
 } shell_t;
@@ -78,24 +67,22 @@ void easymsg_test_packets(void);
 void web_catalog_test(void);
 void web_test_reading(void);
 void web_app_test_menu(void);
+void easymsg_app_test_history(void);
 #endif
 static const char *const view_names[] = {
-    "HOME", "EDITOR", "EDITOR_MENU", "URL_LIST", "HISTORY_LIST", "SUBMITTED", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO", "CONTROLS",
+    "HOME", "SETTINGS", "SETTING_EDIT", "SYSTEM_INFO", "CONTROLS",
 };
 static const char *const event_names[] = {
     "none", "left_tap", "right_tap", "both_tap", "left_hold", "right_hold", "both_hold",
     "left_extended", "both_extended", "press", "release", "app_update", "network_update",
 };
-enum { SUBMIT, KEEP_EDITING, CANCEL_INPUT, URL_SUGGESTIONS, RECENT_INPUT, PASSWORD_MODE, EDITOR_ITEM_COUNT };
-static const char *const editor_items[] = {
-    "Submit", "Keep editing", "Cancel input", "URL suggestions", "Recent input", "Password mode",
-};
-static const char *const settings_items[] = {"Brightness", "Screen timeout", "Controls"};
-static union {
-    input_history_t history;
-    char suggestions[URL_SUGGESTION_COUNT][TEXT_EDITOR_LIMIT + 1];
-} input_options;
-
+static const char *const settings_items[] = {"Brightness", "Screen timeout", "Controls", "Language"};
+static const char *const language_names[] = {"English", "한국어"};
+#if CONFIG_TINYPC_PLATFORM_TESTS
+static const char *const language_key = "language_test";
+#else
+static const char *const language_key = "language_v1";
+#endif
 static bool brightness_valid(uint8_t brightness)
 {
     return brightness >= MIN_BRIGHTNESS && brightness <= 100 && brightness % BRIGHTNESS_STEP == 0;
@@ -113,6 +100,10 @@ static void load_settings(shell_t *shell)
         return;
     }
     shell->storage_ready = true;
+    uint8_t stored_language;
+    if (nvs_get_u8(shell->settings, language_key, &stored_language) == ESP_OK && stored_language < UI_LANGUAGE_COUNT) {
+        ui_set_language((ui_language_t)stored_language);
+    }
 
     // Store brightness and timeout together, with timeout in seconds above the low byte.
     uint32_t stored;
@@ -135,13 +126,25 @@ static void load_settings(shell_t *shell)
     } else {
         ESP_LOGW(TAG, "SETTINGS_READ_ERROR %s", esp_err_to_name(result));
     }
-    ESP_LOGI(TAG, "SETTINGS_LOADED brightness=%u timeout=%u", shell->brightness, timeout_seconds[shell->timeout_index]);
+    ESP_LOGI(TAG, "SETTINGS_LOADED brightness=%u timeout=%u language=%s", shell->brightness,
+             timeout_seconds[shell->timeout_index], ui_language() == UI_KOREAN ? "ko" : "en");
 }
 
 static bool save_setting(shell_t *shell)
 {
     if (!shell->storage_ready) {
         return false;
+    }
+    if (shell->setting == LANGUAGE) {
+        if (shell->preview == ui_language()) {
+            return true;
+        }
+        if (nvs_set_u8(shell->settings, language_key, shell->preview) != ESP_OK || nvs_commit(shell->settings) != ESP_OK) {
+            return false;
+        }
+        ui_set_language((ui_language_t)shell->preview);
+        ESP_LOGI(TAG, "LANGUAGE_SAVED %s", shell->preview == UI_KOREAN ? "ko" : "en");
+        return true;
     }
     uint8_t brightness = shell->setting == BRIGHTNESS ? shell->preview : shell->brightness;
     uint8_t timeout = shell->setting == SCREEN_TIMEOUT ? shell->preview : shell->timeout_index;
@@ -177,48 +180,7 @@ enum { MENU_ROWS = 5 };
 
 static void draw_menu_row(unsigned row, const char *title, bool selected)
 {
-    ui_row(MARGIN, 27 + row * 21, BODY_WIDTH, 20, title, title && selected);
-}
-
-static void draw_list(const char *const *items, unsigned count, unsigned selected)
-{
-    unsigned first = selected / MENU_ROWS * MENU_ROWS;
-    for (unsigned row = 0; row < MENU_ROWS; ++row) {
-        unsigned index = first + row;
-        draw_menu_row(row, index < count ? items[index] : NULL, index == selected);
-    }
-}
-
-static void draw_editor(const shell_t *shell)
-{
-    text_editor_draw(&shell->editor, shell->masked, shell->notice);
-}
-
-enum { RESULT_LINES = 6 };
-
-static const char *result_begin(const shell_t *shell, unsigned page)
-{
-    const char *text = shell->editor.text;
-    for (unsigned index = 0; *text && index < page * RESULT_LINES; ++index) {
-        text = display_ui_next_line(text, BODY_WIDTH);
-    }
-    return text;
-}
-
-static void draw_submitted(const shell_t *shell)
-{
-    if (shell->masked) {
-        line(40, "Password accepted", UI_TEXT);
-        return;
-    }
-    if (shell->editor.length == 0) {
-        line(40, "Empty text", UI_MUTED);
-        return;
-    }
-    const char *cursor = result_begin(shell, shell->result_page);
-    for (int row = 0; row < RESULT_LINES; ++row) {
-        ESP_ERROR_CHECK(display_ui_line(MARGIN, 28 + row * 17, BODY_WIDTH, &cursor, UI_TEXT, UI_BG));
-    }
+    ui_row(MARGIN, 27 + row * 21, BODY_WIDTH, 20, ui_tr(title), title && selected);
 }
 
 static void setting_value(char value[12], setting_t setting, uint8_t option)
@@ -226,41 +188,54 @@ static void setting_value(char value[12], setting_t setting, uint8_t option)
     if (setting == BRIGHTNESS) {
         snprintf(value, 12, "%u%%", option);
     } else if (option == 0) {
-        snprintf(value, 12, "Off");
+        snprintf(value, 12, "%s", ui_tr("Off"));
     } else if (timeout_seconds[option] < 60) {
-        snprintf(value, 12, "%u sec", timeout_seconds[option]);
+        snprintf(value, 12, ui_language() == UI_KOREAN ? "%u초" : "%u sec", timeout_seconds[option]);
     } else {
-        snprintf(value, 12, "%u min", timeout_seconds[option] / 60);
+        snprintf(value, 12, ui_language() == UI_KOREAN ? "%u분" : "%u min", timeout_seconds[option] / 60);
     }
 }
 
 static void draw_settings(const shell_t *shell)
 {
     for (unsigned row = 0; row < SETTINGS_COUNT; ++row) {
-        int y = 27 + row * 25;
+        int y = 27 + row * 22;
         uint16_t background = row == shell->setting ? UI_SELECTED : UI_BG;
         char value[12];
-        ui_row(MARGIN, y, BODY_WIDTH, 24, settings_items[row], row == shell->setting);
-        if (row != SHOW_CONTROLS) {
+        ui_row(MARGIN, y, BODY_WIDTH, 21, ui_tr(settings_items[row]), row == shell->setting);
+        if (row == LANGUAGE) {
+            ui_line(159, y + 2, 73, language_names[ui_language()], UI_ACCENT, background);
+        } else if (row != SHOW_CONTROLS) {
             setting_value(value, row, row == BRIGHTNESS ? shell->brightness : shell->timeout_index);
-            ui_line(170, y + 4, 62, value, UI_ACCENT, background);
+            ui_line(170, y + 2, 62, value, UI_ACCENT, background);
         }
     }
-    line(110, shell->notice ? shell->notice : "", UI_ACCENT);
+    line(117, shell->notice ? ui_tr(shell->notice) : "", UI_ACCENT);
 }
 
 static void draw_setting_edit(const shell_t *shell)
 {
+    if (shell->setting == LANGUAGE) {
+        for (unsigned i = 0; i < UI_LANGUAGE_COUNT; ++i) {
+            ui_row(MARGIN, 27 + i * 25, BODY_WIDTH, 24, language_names[i], i == shell->preview);
+        }
+        line(117, shell->notice ? ui_tr(shell->notice) : "", UI_ACCENT);
+        return;
+    }
     char value[12];
     setting_value(value, shell->setting, shell->preview);
     clear_body(45, 80);
-    ESP_ERROR_CHECK(display_text_scaled(MARGIN, 48, value, 2, UI_ACCENT, UI_BG));
+    if (ui_language() == UI_KOREAN && shell->setting == SCREEN_TIMEOUT) {
+        line(48, value, UI_ACCENT);
+    } else {
+        ESP_ERROR_CHECK(display_text_scaled(MARGIN, 48, value, 2, UI_ACCENT, UI_BG));
+    }
     if (shell->setting == BRIGHTNESS) {
         ESP_ERROR_CHECK(display_fill(MARGIN, 87, BODY_WIDTH, 7, UI_PANEL));
         ESP_ERROR_CHECK(display_fill(MARGIN, 87, shell->preview * BODY_WIDTH / 100, 7, UI_ACCENT));
     }
     if (shell->notice) {
-        line(108, shell->notice, UI_ACCENT);
+        line(108, ui_tr(shell->notice), UI_ACCENT);
     }
 }
 
@@ -273,15 +248,15 @@ static const char *const controls[][6] = {
     {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
     {"Quickdraw", "Tap left/right  Change tab", "Hold either  Start duel", "Left button  Fire", "Both buttons  Back", NULL},
     {"Web", "Search  Address or words", "Hold left 1.4 s  Finish", "Hold either  Page actions", "Tap left/right  Turn page", "Tap both  Back"},
-    {"EasyMsg", "Tap left in chat  Type", "Tap right  Older message", "Hold right  Newer message", "Hold both in chat  Retry", "Tap both  Back"},
+    {"EasyMsg", "Right  Read older", "Left  Scroll down", "Left at bottom  Type", "Hold both in chat  Retry", "Tap both  Back"},
 };
 enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
 
 static void draw_controls(unsigned page)
 {
-    line(27, controls[page][0], UI_ACCENT);
+    line(27, ui_tr(controls[page][0]), UI_ACCENT);
     for (unsigned row = 1; row < 6; ++row) {
-        line(27 + row * 18, controls[page][row] ? controls[page][row] : "", UI_TEXT);
+        line(27 + row * 18, controls[page][row] ? ui_tr(controls[page][row]) : "", UI_TEXT);
     }
     char position[10];
     snprintf(position, sizeof(position), "%u/%u", page + 1, CONTROL_PAGES);
@@ -310,24 +285,28 @@ static void draw_system_info(void)
     size_t total = 0;
     size_t free_bytes = 0;
     esp_err_t fs = storage_space(&total, &free_bytes);
-    char message[38];
-    snprintf(message, sizeof(message), "ESP32 rev %u.%u   Cores %u", chip.revision / 100, chip.revision % 100, chip.cores);
+    char message[52];
+    bool ko = ui_language() == UI_KOREAN;
+    snprintf(message, sizeof(message), ko ? "ESP32 v%u.%u  코어 %u" : "ESP32 rev %u.%u   Cores %u",
+             chip.revision / 100, chip.revision % 100, chip.cores);
     line(26, message, UI_TEXT);
-    snprintf(message, sizeof(message), "Flash %" PRIu32 "/%" PRIu32 " MiB", configured >> 20, physical >> 20);
+    snprintf(message, sizeof(message), ko ? "플래시 %" PRIu32 "/%" PRIu32 " MiB" : "Flash %" PRIu32 "/%" PRIu32 " MiB",
+             configured >> 20, physical >> 20);
     line(41, message, UI_TEXT);
     if (fs == ESP_OK) {
-        snprintf(message, sizeof(message), "Files free: %u/%u KiB", (unsigned)(free_bytes >> 10), (unsigned)(total >> 10));
+        snprintf(message, sizeof(message), ko ? "저장 여유 %u/%u KiB" : "Files free: %u/%u KiB",
+                 (unsigned)(free_bytes >> 10), (unsigned)(total >> 10));
         line(56, message, UI_TEXT);
     } else {
-        line(56, "Files unavailable", UI_MUTED);
+        line(56, ui_tr("Files unavailable"), UI_MUTED);
     }
-    snprintf(message, sizeof(message), "Firmware: %" PRIu32 " B", image.image_len);
+    snprintf(message, sizeof(message), ko ? "펌웨어 %" PRIu32 " B" : "Firmware: %" PRIu32 " B", image.image_len);
     line(71, message, UI_TEXT);
-    snprintf(message, sizeof(message), "Free RAM: %u B", free_heap);
+    snprintf(message, sizeof(message), ko ? "여유 RAM %u B" : "Free RAM: %u B", free_heap);
     line(86, message, UI_TEXT);
-    snprintf(message, sizeof(message), "Minimum free RAM: %u B", minimum);
+    snprintf(message, sizeof(message), ko ? "최저 여유 %u B" : "Minimum free RAM: %u B", minimum);
     line(101, message, UI_TEXT);
-    snprintf(message, sizeof(message), "Largest RAM block: %u B", largest);
+    snprintf(message, sizeof(message), ko ? "최대 연속 %u B" : "Largest RAM block: %u B", largest);
     line(116, message, UI_TEXT);
     ESP_LOGI(TAG, "SYSTEM app=%s image=%" PRIu32 " flash=%" PRIu32 "/%" PRIu32 " files=%u/%u",
              app ? app->label : "unknown", image.image_len, configured, physical, (unsigned)free_bytes, (unsigned)total);
@@ -337,7 +316,7 @@ static void render_builtin(void *context, bool new_view)
 {
     const shell_t *shell = context;
     static const char *const titles[] = {
-        "TinyPC", "Text input", "Finish input", "URL suggestions", "Recent input", "Submitted", "Settings", "", "System info", "Controls",
+        "TinyPC", "Settings", "", "System info", "Controls",
     };
     if (new_view) {
         ui_clear();
@@ -346,30 +325,6 @@ static void render_builtin(void *context, bool new_view)
 
     switch (shell->view) {
     case HOME:
-        break;
-    case EDITOR:
-        draw_editor(shell);
-        break;
-    case EDITOR_MENU:
-        draw_list(editor_items, shell->masked ? URL_SUGGESTIONS : EDITOR_ITEM_COUNT, shell->editor_choice);
-        break;
-    case URL_LIST:
-    case HISTORY_LIST: {
-        const char *items[INPUT_HISTORY_COUNT];
-        unsigned count = shell->view == URL_LIST ? shell->suggestion_count : input_history_size(&input_options.history);
-        if (count == 0) {
-            line(40, shell->view == URL_LIST ? "No URL suggestions" : "No recent submissions", UI_MUTED);
-        }
-        for (unsigned item = 0; item < count; ++item) {
-            items[item] = shell->view == URL_LIST ? input_options.suggestions[item] : input_options.history.entries[item];
-        }
-        if (count) {
-            draw_list(items, count, shell->list_choice);
-        }
-        break;
-    }
-    case SUBMITTED:
-        draw_submitted(shell);
         break;
     case SETTINGS:
         draw_settings(shell);
@@ -405,71 +360,6 @@ static unsigned move_choice(unsigned choice, button_event_t event, unsigned coun
     return choice;
 }
 
-static app_action_t use_editor(shell_t *shell, button_event_t event)
-{
-    text_input_action_t action = text_editor_handle(&shell->editor, event);
-    if (action == TEXT_INPUT_KEEP) {
-        return APP_KEEP;
-    }
-    if (action == TEXT_INPUT_FULL) {
-        shell->notice = "Text is full";
-    }
-    if (action == TEXT_INPUT_BACK) {
-        shell->view = shell->editor_parent;
-        shell->keep_draft = shell->view == HOME;
-        return shell->keep_draft ? APP_CLOSE : APP_REDRAW_PAGE;
-    }
-    if (!shell->masked) {
-        static const char *const modes[] = {"lower", "upper", "symbols"};
-        ESP_LOGI(TAG, "EDITOR mode=%s length=%u candidates=%u menu=%d", modes[shell->editor.mode],
-                 shell->editor.length, shell->editor.count, shell->editor.mode_menu);
-    }
-    if (action == TEXT_INPUT_FINISH) {
-        shell->editor_choice = 0;
-        shell->view = EDITOR_MENU;
-        return APP_REDRAW_PAGE;
-    }
-    return APP_REDRAW;
-}
-
-static void editor_menu_select(shell_t *shell)
-{
-    switch (shell->editor_choice) {
-    case SUBMIT:
-        shell->view = SUBMITTED;
-        shell->result_page = 0;
-        if (!shell->masked) {
-            esp_err_t load = input_history_load(&input_options.history);
-            esp_err_t save = load == ESP_OK || load == ESP_ERR_NOT_FOUND ?
-                input_history_record(&input_options.history, shell->editor.text) : load;
-            ESP_LOGI(TAG, "TEXT_SUBMITTED length=%u history=%s", shell->editor.length, esp_err_to_name(save));
-        }
-        break;
-    case KEEP_EDITING:
-        shell->view = EDITOR;
-        shell->editor_parent = EDITOR_MENU;
-        break;
-    case CANCEL_INPUT:
-        shell->view = HOME;
-        break;
-    case URL_SUGGESTIONS:
-        shell->suggestion_count = input_url_suggestions(shell->editor.text, input_options.suggestions);
-        shell->list_choice = 0;
-        shell->view = URL_LIST;
-        break;
-    case RECENT_INPUT:
-        input_history_load(&input_options.history);
-        shell->list_choice = 0;
-        shell->view = HISTORY_LIST;
-        break;
-    case PASSWORD_MODE:
-        shell->masked = true;
-        shell->view = EDITOR;
-        shell->editor_parent = EDITOR_MENU;
-        break;
-    }
-}
-
 static app_action_t dispatch_builtin(void *context, button_event_t event)
 {
     shell_t *shell = context;
@@ -479,37 +369,6 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
     switch (shell->view) {
     case HOME:
         return APP_CLOSE;
-    case EDITOR:
-        return use_editor(shell, event);
-    case EDITOR_MENU:
-        shell->editor_choice = move_choice(shell->editor_choice, event, shell->masked ? URL_SUGGESTIONS : EDITOR_ITEM_COUNT);
-        if (event == BUTTON_EVENT_BOTH_TAP) {
-            shell->view = EDITOR;
-            shell->editor_parent = EDITOR_MENU;
-        } else if (event == BUTTON_EVENT_BOTH_HOLD) {
-            shell->view = HOME;
-            shell->keep_draft = true;
-        } else if (select_event(event)) {
-            editor_menu_select(shell);
-        }
-        break;
-    case URL_LIST:
-    case HISTORY_LIST: {
-        unsigned count = shell->view == URL_LIST ? shell->suggestion_count : input_history_size(&input_options.history);
-        if (both) {
-            shell->view = event == BUTTON_EVENT_BOTH_TAP ? EDITOR_MENU : HOME;
-        } else if (select_event(event) && count) {
-            const char *choice = shell->view == URL_LIST ? input_options.suggestions[shell->list_choice] :
-                input_options.history.entries[shell->list_choice];
-            if (text_editor_set(&shell->editor, choice)) {
-                shell->editor_parent = shell->view;
-                shell->view = EDITOR;
-            }
-        } else {
-            shell->list_choice = move_choice(shell->list_choice, event, count);
-        }
-        break;
-    }
     case SETTINGS:
         if (both) {
             shell->view = HOME;
@@ -518,7 +377,8 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
                 shell->controls_page = 0;
                 shell->view = CONTROLS;
             } else {
-                shell->preview = shell->setting == BRIGHTNESS ? shell->brightness : shell->timeout_index;
+                shell->preview = shell->setting == BRIGHTNESS ? shell->brightness :
+                                 shell->setting == LANGUAGE ? ui_language() : shell->timeout_index;
                 shell->view = SETTING_EDIT;
             }
         } else {
@@ -536,6 +396,8 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
             } else {
                 shell->notice = "Could not save";
             }
+        } else if (shell->setting == LANGUAGE) {
+            shell->preview = move_choice(shell->preview, event, UI_LANGUAGE_COUNT);
         } else if (shell->setting == SCREEN_TIMEOUT) {
             unsigned step = event == BUTTON_EVENT_RIGHT_TAP ? 1 : TIMEOUT_COUNT - 1;
             shell->preview = (shell->preview + step) % TIMEOUT_COUNT;
@@ -547,16 +409,6 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
                 ESP_ERROR_CHECK(display_set_brightness(shell->preview));
                 ESP_LOGI(TAG, "BRIGHTNESS_PREVIEW %u", shell->preview);
             }
-        }
-        break;
-    case SUBMITTED:
-        if (!shell->masked && event == BUTTON_EVENT_LEFT_TAP && *result_begin(shell, shell->result_page + 1)) {
-            ++shell->result_page;
-        } else if (event == BUTTON_EVENT_RIGHT_TAP && shell->result_page > 0) {
-            --shell->result_page;
-        }
-        if (both) {
-            shell->view = HOME;
         }
         break;
     case SYSTEM_INFO:
@@ -578,28 +430,6 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
     return shell->view == previous ? APP_REDRAW : APP_REDRAW_PAGE;
 }
 
-static void open_editor(void *context)
-{
-    shell_t *shell = context;
-    shell->view = EDITOR;
-    shell->editor_parent = HOME;
-    shell->masked = shell->keep_draft && shell->draft_masked;
-    if (!shell->keep_draft) {
-        text_editor_start(&shell->editor);
-    }
-    shell->keep_draft = false;
-}
-
-static void close_editor(void *context)
-{
-    shell_t *shell = context;
-    shell->draft_masked = shell->keep_draft && shell->masked;
-    if (!shell->keep_draft) {
-        text_editor_start(&shell->editor);
-    }
-    shell->masked = false;
-}
-
 static void open_settings(void *context)
 {
     shell_t *shell = context;
@@ -615,7 +445,6 @@ static void open_system_info(void *context)
 
 // Register another app by adding its descriptor here. The shell owns one active app.
 static const app_t *const apps[] = {
-    &(const app_t){.name = "Text input", .open = open_editor, .close = close_editor, .input = dispatch_builtin, .draw = render_builtin},
     &(const app_t){.name = "Settings", .open = open_settings, .input = dispatch_builtin, .draw = render_builtin},
     &(const app_t){.name = "System info", .open = open_system_info, .input = dispatch_builtin, .draw = render_builtin},
     &(const app_t){.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
@@ -632,20 +461,23 @@ enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
 static void render_home_status(bool force)
 {
     enum { X = 104 };
-    static char last[19];
+    static char last[24];
     static const char *const wifi[] = {"Wi-Fi off", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi OK"};
+    static const char *const wifi_ko[] = {"Wi-Fi 끔", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi 연결"};
     struct tm local;
     char clock[6] = "--:--";
     if (system_clock_local(&local)) {
         strftime(clock, sizeof(clock), "%H:%M", &local);
     }
     char status[sizeof(last)];
-    snprintf(status, sizeof(status), "%s  %s", wifi[wifi_service_status()], clock);
+    const char *const *labels = ui_language() == UI_KOREAN ? wifi_ko : wifi;
+    snprintf(status, sizeof(status), "%s  %s", labels[wifi_service_status()], clock);
     if (!force && strcmp(status, last) == 0) {
         return;
     }
     strcpy(last, status);
-    ui_line(X, 4, BOARD_LCD_WIDTH - X - MARGIN, status, UI_ACCENT, UI_BG);
+    const char *cursor = status;
+    ESP_ERROR_CHECK(display_utf8_line(X, 4, BOARD_LCD_WIDTH - X - MARGIN, &cursor, UI_ACCENT, UI_BG));
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
     ESP_LOGI(TAG, "HOME_STATUS %s", status);
 #endif
@@ -744,10 +576,10 @@ void app_main(void)
     web_catalog_test();
     web_app_test_menu();
     easymsg_test_packets();
+    easymsg_app_test_history();
 #endif
     chess_app_test();
-    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
-    assert(shell.home_choice == 1);
+    assert(shell.home_choice == 0);
     route_input(&shell, BUTTON_EVENT_RIGHT_HOLD);
     assert(shell.view == SETTINGS && shell.active_app);
     route_input(&shell, BUTTON_EVENT_LEFT_TAP);
@@ -761,24 +593,25 @@ void app_main(void)
     route_input(&shell, BUTTON_EVENT_BOTH_TAP);
     assert(shell.view == SETTINGS && shell.setting == SHOW_CONTROLS);
     ESP_LOGI(TAG, "CONTROLS_NAVIGATION_PASS");
+    ui_language_t previous_language = ui_language();
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.view == SETTING_EDIT && shell.setting == LANGUAGE);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    uint8_t persisted_language;
+    ESP_ERROR_CHECK(nvs_get_u8(shell.settings, language_key, &persisted_language));
+    assert(shell.view == SETTINGS && ui_language() != previous_language && persisted_language == ui_language());
+    assert(!strcmp(ui_tr("Settings"), ui_language() == UI_KOREAN ? "설정" : "Settings"));
+    shell.preview = previous_language;
+    assert(save_setting(&shell));
+    ESP_LOGI(TAG, "LANGUAGE_SELECTION_AND_STORAGE_PASS");
     route_input(&shell, BUTTON_EVENT_BOTH_TAP);
     route_input(&shell, BUTTON_EVENT_LEFT_TAP);
     route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
     assert(shell.view == SYSTEM_INFO && shell.active_app);
     route_input(&shell, BUTTON_EVENT_BOTH_HOLD);
     assert(shell.view == HOME && !shell.active_app);
-    shell.home_choice = 0;
-    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
-    assert(shell.view == EDITOR);
-    assert(text_editor_set(&shell.editor, "kept"));
-    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
-    assert(shell.view == HOME && shell.keep_draft);
-    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
-    assert(shell.view == EDITOR && strcmp(shell.editor.text, "kept") == 0);
-    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
-    shell.keep_draft = false;
-    close_editor(&shell);
-    ESP_LOGI(TAG, "EDITOR_HOME_DRAFT_PASS");
     ESP_LOGI(TAG, "APP_REGISTRY_PASS");
 #endif
     ESP_ERROR_CHECK(button_events_start());
@@ -864,7 +697,7 @@ void app_main(void)
                     render_home_status(false);
                 }
 #endif
-            } else if (shell.view == EDITOR || (shell.active_app && shell.active_app->button_lifecycle)) {
+            } else if (shell.active_app && shell.active_app->button_lifecycle) {
                 route_input(&shell, event);
             }
             continue;
@@ -872,7 +705,7 @@ void app_main(void)
         if (event == BUTTON_EVENT_RELEASE) {
             pressed = false;
             wake_press = false;
-            if (shell.view == EDITOR || (shell.active_app && shell.active_app->button_lifecycle)) {
+            if (shell.active_app && shell.active_app->button_lifecycle) {
                 route_input(&shell, event);
             }
             if (power_pending) {
@@ -890,7 +723,7 @@ void app_main(void)
             continue;
         }
 
-        if (!shell.masked && !(shell.active_app && shell.active_app->private_input)) {
+        if (!(shell.active_app && shell.active_app->private_input)) {
             ESP_LOGI(TAG, "INPUT %s", event_names[event]);
         }
         if (!shell.active_app && event == BUTTON_EVENT_BOTH_TAP) {
@@ -908,7 +741,7 @@ void app_main(void)
             }
             continue;
         }
-        if (event == BUTTON_EVENT_LEFT_EXTENDED && shell.view != EDITOR && !(shell.active_app && shell.active_app->button_lifecycle)) {
+        if (event == BUTTON_EVENT_LEFT_EXTENDED && !(shell.active_app && shell.active_app->button_lifecycle)) {
             continue;
         }
 

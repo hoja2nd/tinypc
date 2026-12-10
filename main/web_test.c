@@ -195,14 +195,25 @@ void web_test_run(bool local_fixtures)
             ESP_LOGW(TAG, "MALFORMED_FIXTURE_MISSING %s", error);
         }
     }
+    char search[WEB_URL_LIMIT + 1];
+    assert(web_search_site("https://www.wikipedia.org/") == WEB_SITE_WIKIPEDIA);
+    assert(web_search_site("https://lite.duckduckgo.com/lite/") == WEB_SITE_DDG);
+    assert(web_search_site("https://lite.duckduckgo.com/lite/?q=ESP32") == WEB_SITE_NONE);
+    if (web_site_search_url(WEB_SITE_WIKIPEDIA, "서울", search) &&
+        web_fetch(doc, search, &cancelled, error) && strstr(doc->title, "서울") && strstr(doc->body, "서울")) {
+        ESP_LOGI(TAG, "WIKIPEDIA_SITE_SEARCH_PASS text=%u heap=%u minimum=%u largest=%u",
+                 (unsigned)strlen(doc->body), (unsigned)heap_caps_get_free_size(caps),
+                 (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
+    } else {
+        ESP_LOGW(TAG, "WIKIPEDIA_SITE_SEARCH_MISSING %s", error);
+    }
     free(doc->image.pixels);
     free(doc);
-    char search[WEB_URL_LIMIT + 1];
     web_search_results_t *results = calloc(1, sizeof(*results));
     bool valid = results && search_fixture(results);
     if (!valid) {
         ESP_LOGE(TAG, "FAIL structured search fixture");
-    } else if (web_search_url("ESP32", search) && web_search_fetch(results, search, &cancelled, error) &&
+    } else if (web_site_search_url(WEB_SITE_DDG, "ESP32", search) && web_search_fetch(results, search, &cancelled, error) &&
                results->count && results->items[0].title[0] && results->items[0].snippet[0] &&
                strncmp(results->items[0].url, "https://", 8) == 0) {
         ESP_LOGI(TAG, "PUBLIC_SEARCH_PASS results=%u title=%u snippet=%u", results->count,

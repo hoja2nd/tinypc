@@ -19,7 +19,7 @@
 #include "system_clock.h"
 #include "wifi_service.h"
 
-enum { RECEIVE_LIMIT = 65536, REDIRECT_LIMIT = 3, REQUEST_MS = 14000, CONNECT_MS = 8000, CHUNK = 1024 };
+enum { RECEIVE_LIMIT = 131072, REDIRECT_LIMIT = 3, REQUEST_MS = 14000, CONNECT_MS = 8000, CHUNK = 1024 };
 
 static bool parse_url(const char *url, struct http_parser_url *parts)
 {
@@ -133,15 +133,14 @@ bool web_resolve(const char *base, const char *target, char address[WEB_URL_LIMI
     return true;
 }
 
-bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
+static bool query_url(const char *prefix, const char *query, char address[WEB_URL_LIMIT + 1])
 {
-    static const char prefix[] = "https://lite.duckduckgo.com/lite/?kl=kr-kr&q=";
     static const char hex[] = "0123456789ABCDEF";
     if (!*query) {
         return false;
     }
     strcpy(address, prefix);
-    size_t length = sizeof(prefix) - 1;
+    size_t length = strlen(prefix);
     for (const unsigned char *value = (const unsigned char *)query; *value; ++value) {
         unsigned char byte = *value;
         bool ordinary = isalnum(byte) || strchr("-._~", byte) != NULL;
@@ -158,6 +157,40 @@ bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
     }
     address[length] = '\0';
     return true;
+}
+
+bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
+{
+    return query_url("https://lite.duckduckgo.com/lite/?kl=kr-kr&q=", query, address);
+}
+
+web_site_t web_search_site(const char *address)
+{
+    struct http_parser_url parts;
+    if (!parse_url(address, &parts) || (parts.field_set & (1 << UF_QUERY)) ||
+        (parts.port && parts.port != 443 && parts.port != 80)) {
+        return WEB_SITE_NONE;
+    }
+    const char *host = address + parts.field_data[UF_HOST].off;
+    unsigned length = parts.field_data[UF_HOST].len;
+    const char *path = parts.field_set & (1 << UF_PATH) ? address + parts.field_data[UF_PATH].off : "/";
+    if (((length == 17 && !strncasecmp(host, "www.wikipedia.org", length)) ||
+         (length == 13 && !strncasecmp(host, "wikipedia.org", length))) && !strcmp(path, "/")) {
+        return WEB_SITE_WIKIPEDIA;
+    }
+    if (length == 19 && !strncasecmp(host, "lite.duckduckgo.com", length) &&
+        (!strcmp(path, "/") || !strcmp(path, "/lite") || !strcmp(path, "/lite/"))) {
+        return WEB_SITE_DDG;
+    }
+    return WEB_SITE_NONE;
+}
+
+bool web_site_search_url(web_site_t site, const char *query, char address[WEB_URL_LIMIT + 1])
+{
+    if (site == WEB_SITE_WIKIPEDIA) {
+        return query_url("https://ko.wikipedia.org/w/index.php?search=", query, address);
+    }
+    return site == WEB_SITE_DDG && web_search_url(query, address);
 }
 
 static int hex_digit(unsigned char byte)
@@ -398,6 +431,9 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
     } else if (amount < length) {
         response->html.document->clipped = true;
         response->done = true;
+    } else if ((response->html.document->clipped && (response->plain || response->html.primary[0])) ||
+               (response->html.primary[0] && !response->html.primary_depth && response->html.body_size)) {
+        response->done = true;
     }
     return 0;
 }
@@ -544,7 +580,15 @@ static const char *request(response_t *response, const char *address, int64_t de
         }
     }
     esp_tls_conn_destroy(connection);
-    return within(deadline, cancelled) ? error : "Request timed out or cancelled";
+    if (within(deadline, cancelled)) {
+        return error;
+    }
+    if (!atomic_load(cancelled) && !response->format && !response->error && response->html.document &&
+        response->status >= 200 && response->status < 300 && response->html.body_size) {
+        response->html.document->clipped |= !response->done;
+        return NULL;
+    }
+    return "Request timed out or cancelled";
 }
 
 static bool fetch(web_document_t *document, web_search_results_t *search, const char *address,
@@ -589,6 +633,7 @@ static bool fetch(web_document_t *document, web_search_results_t *search, const 
                 strcpy(error, search->blocked ? "DuckDuckGo challenge" : "No search results");
                 return false;
             }
+            html_reader_finish(&response.html);
             return true;
         }
         char next[WEB_URL_LIMIT + 1];

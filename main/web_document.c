@@ -235,6 +235,14 @@ static void trim_field(char *text, size_t size)
     text[size] = '\0';
 }
 
+void html_reader_finish(html_reader_t *reader)
+{
+    if (reader->document) {
+        trim_field(reader->document->body, reader->body_size);
+        trim_field(reader->document->title, reader->title_size);
+    }
+}
+
 static void search_tag(html_reader_t *reader, const char *tag, const char *attrs, bool closing)
 {
     web_search_results_t *results = reader->search;

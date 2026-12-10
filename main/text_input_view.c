@@ -16,11 +16,11 @@ void text_editor_draw(const text_editor_t *editor, bool masked, const char *noti
     mode_was_open = editor->mode_menu;
     if (editor->mode_menu) {
         for (unsigned mode = 0; mode < TEXT_MODE_COUNT; ++mode) {
-            ui_row(UI_MARGIN, 29 + mode * 25, width, 24, text_editor_mode_name(mode), mode == editor->mode_choice);
+            ui_row(UI_MARGIN, 29 + mode * 25, width, 24, ui_tr(text_editor_mode_name(mode)), mode == editor->mode_choice);
         }
         return;
     }
-    ui_line(UI_MARGIN, 28, width, text_editor_mode_name(editor->mode), UI_ACCENT, UI_BG);
+    ui_line(UI_MARGIN, 28, width, ui_tr(text_editor_mode_name(editor->mode)), UI_ACCENT, UI_BG);
     char preview[57];
     text_editor_preview(editor, masked, preview, sizeof(preview) - 1);
     size_t length = strlen(preview);
@@ -45,6 +45,6 @@ void text_editor_draw(const text_editor_t *editor, bool masked, const char *noti
             ESP_ERROR_CHECK(display_ui_line(x + 2, 99, 104, &items, UI_TEXT, bg));
         }
     }
-    ui_line(UI_MARGIN, 117, width, notice ? notice : editor->delete_on_release ? "Delete pending" : "",
+    ui_line(UI_MARGIN, 117, width, notice ? notice : editor->delete_on_release ? ui_tr("Delete pending") : "",
             UI_ACCENT, UI_BG);
 }

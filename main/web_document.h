@@ -67,3 +67,4 @@ typedef struct {
 void html_reader_init(html_reader_t *reader, web_document_t *document);
 void html_search_init(html_reader_t *reader, web_search_results_t *results);
 void html_reader_read(html_reader_t *reader, const char *bytes, size_t size, bool plain);
+void html_reader_finish(html_reader_t *reader);

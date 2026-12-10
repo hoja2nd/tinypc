@@ -63,7 +63,7 @@ static void report(esp_err_t result)
 
 static void line(int y, const char *value, uint16_t color)
 {
-    ui_line(MARGIN, y, BODY_WIDTH, value, color, UI_BG);
+    ui_line(MARGIN, y, BODY_WIDTH, ui_tr(value), color, UI_BG);
 }
 
 static void clean_ssid(const wifi_network_t *entry, char value[33])
@@ -91,7 +91,7 @@ static void draw_row(unsigned row, const char *label, const char *detail, bool s
 static void draw_menu(const char *const *labels, unsigned count)
 {
     for (unsigned row = 0; row < MENU_COUNT; ++row) {
-        ui_row(MARGIN, 26 + row * 22, BODY_WIDTH, 21, row < count ? labels[row] : NULL,
+        ui_row(MARGIN, 26 + row * 22, BODY_WIDTH, 21, row < count ? ui_tr(labels[row]) : NULL,
                row < count && row == selection);
     }
 }
@@ -170,7 +170,7 @@ static void draw(void *context, bool new_page)
         if (changed) {
             ui_title("Wi-Fi password");
         }
-        text_editor_draw(&password, true, notice);
+        text_editor_draw(&password, true, ui_tr(notice));
         return;
     case PASSWORD_CONFIRM: {
         ui_title("Wi-Fi password");

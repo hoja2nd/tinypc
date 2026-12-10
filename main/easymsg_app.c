@@ -24,6 +24,7 @@ static view_t page, before_pair;
 static unsigned selection, older;
 static size_t message_offset, next_offset;
 static uint32_t message_order;
+static bool at_latest;
 static easymsg_peer_t chosen;
 static text_editor_t draft;
 static char draft_peer[65];
@@ -78,9 +79,18 @@ static const char *name(const easymsg_peer_t *peer)
     return peer->name[0] ? peer->name : peer->id;
 }
 
+static void open_messages(void)
+{
+    older = 0;
+    message_order = 0;
+    message_offset = next_offset = 0;
+    at_latest = true;
+    go(MESSAGES);
+}
+
 static void line(int y, const char *text, uint16_t ink)
 {
-    ui_line(UI_MARGIN, y, WIDTH, text, ink, UI_BG);
+    ui_line(UI_MARGIN, y, WIDTH, ui_tr(text), ink, UI_BG);
 }
 
 static bool registered_id(const char *id)
@@ -215,6 +225,32 @@ static const char *bubble_end(const char *start, int limit, int *lines, int *wid
     return cursor;
 }
 
+static size_t preceding_segment(const char *text, size_t offset)
+{
+    size_t previous = 0;
+    for (const char *cursor = text; *cursor && (size_t)(cursor - text) < offset;) {
+        previous = (size_t)(cursor - text);
+        int lines, width;
+        cursor = bubble_end(cursor, BUBBLE_LINES, &lines, &width);
+    }
+    return previous;
+}
+
+static bool read_visible(easymsg_message_t *message)
+{
+    if (at_latest || !message_order) {
+        return easymsg_service_read(chosen.id, older, message);
+    }
+    // Keep the same message in view when a new arrival shifts the history indices.
+    for (unsigned index = 0; easymsg_service_read(chosen.id, index, message); ++index) {
+        older = index;
+        if (message->order == message_order) {
+            break;
+        }
+    }
+    return message->order != 0;
+}
+
 static void draw_bubble(const char *cursor, int lines, int text_width, int bottom, bool sent)
 {
     int width = text_width + 2 * BUBBLE_PADDING + 4;
@@ -234,14 +270,17 @@ static void draw_bubble(const char *cursor, int lines, int text_width, int botto
 
 static void draw_messages(const easymsg_snapshot_t *snapshot, bool force)
 {
-    easymsg_message_t message;
-    bool found = easymsg_service_read(chosen.id, older, &message);
+    easymsg_message_t message = {0};
+    bool found = read_visible(&message);
     uint32_t order = found ? message.order : 0;
     easymsg_delivery_t delivery = found ? message.delivery : EASYMSG_RECEIVED;
     bool online = connected(snapshot, chosen.id);
     if (order != message_order) {
+        message_offset = found && (at_latest || message_offset == SIZE_MAX) ?
+                         preceding_segment(message.text, SIZE_MAX) : 0;
         message_order = order;
-        message_offset = 0;
+    } else if (found && message_offset == SIZE_MAX) {
+        message_offset = preceding_segment(message.text, SIZE_MAX);
     }
     if (!force && painted_chat.order == order && painted_chat.older == older &&
         painted_chat.offset == message_offset && painted_chat.delivery == delivery && painted_chat.online == online) {
@@ -255,8 +294,8 @@ static void draw_messages(const easymsg_snapshot_t *snapshot, bool force)
     ESP_ERROR_CHECK(display_fill(0, CHAT_TOP, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT - CHAT_TOP, CHAT_BG));
     next_offset = 0;
     if (!found) {
-        ui_line(UI_MARGIN, CHAT_TOP + 6, WIDTH, "No messages", CHAT_MUTED, CHAT_BG);
-        ui_line(UI_MARGIN, 117, WIDTH, online ? "Connected" : "Offline", CHAT_MUTED, CHAT_BG);
+        ui_line(UI_MARGIN, CHAT_TOP + 6, WIDTH, ui_tr("No messages"), CHAT_MUTED, CHAT_BG);
+        ui_line(UI_MARGIN, 117, WIDTH, ui_tr(online ? "Connected" : "Offline"), CHAT_MUTED, CHAT_BG);
         return;
     }
     const char *start = message.text + message_offset;
@@ -265,6 +304,7 @@ static void draw_messages(const easymsg_snapshot_t *snapshot, bool force)
     int bottom = CHAT_BOTTOM;
     draw_bubble(start, lines ? lines : 1, width, bottom, delivery != EASYMSG_RECEIVED);
     next_offset = *end ? end - message.text : 0;
+    at_latest = older == 0 && !next_offset;
     bottom -= (lines ? lines : 1) * BUBBLE_LINE + 2 * BUBBLE_PADDING + BUBBLE_GAP;
     if (!message_offset) {
         for (unsigned i = older + 1; bottom - CHAT_TOP >= BUBBLE_LINE + 2 * BUBBLE_PADDING; ++i) {
@@ -280,26 +320,39 @@ static void draw_messages(const easymsg_snapshot_t *snapshot, bool force)
         }
     }
     static const char *const labels[] = {"Received", "Pending", "Delivered", "Sent"};
-    ui_line(UI_MARGIN, 117, WIDTH, next_offset ? "Message continues" : labels[delivery], CHAT_MUTED, CHAT_BG);
+    ui_line(UI_MARGIN, 117, WIDTH, ui_tr(next_offset ? "Message continues" : labels[delivery]), CHAT_MUTED, CHAT_BG);
 }
 
-static void previous_message_screen(void)
+static void move_to_older(void)
 {
     easymsg_message_t message;
-    if (!message_offset || !easymsg_service_read(chosen.id, older, &message) || message.order != message_order) {
-        if (older) {
-            --older;
-        }
-        message_offset = 0;
-        return;
+    if (message_offset && message_offset != SIZE_MAX &&
+        easymsg_service_read(chosen.id, older, &message) && message.order == message_order) {
+        at_latest = false;
+        message_offset = preceding_segment(message.text, message_offset);
+    } else if (easymsg_service_read(chosen.id, older + 1, &message)) {
+        ++older;
+        at_latest = false;
+        message_order = 0;
+        message_offset = SIZE_MAX;
     }
-    size_t previous = 0;
-    for (const char *cursor = message.text; cursor < message.text + message_offset;) {
-        previous = cursor - message.text;
-        int lines, width;
-        cursor = bubble_end(cursor, BUBBLE_LINES, &lines, &width);
+}
+
+static bool move_to_newer(void)
+{
+    if (next_offset) {
+        message_offset = next_offset;
+        at_latest = false;
+        return true;
     }
-    message_offset = previous;
+    if (!older) {
+        return false;
+    }
+    --older;
+    message_order = 0;
+    message_offset = 0;
+    at_latest = false;
+    return true;
 }
 
 static void draw(void *context, bool new_page)
@@ -310,9 +363,7 @@ static void draw(void *context, bool new_page)
         saving_draft = false;
         if (snapshot.send_saved > 0) {
             text_editor_start_ascii(&draft, TEXT_EDITOR_LIMIT);
-            older = 0;
-            message_offset = 0;
-            go(MESSAGES);
+            open_messages();
         } else {
             notice = "Could not queue message";
         }
@@ -330,7 +381,7 @@ static void draw(void *context, bool new_page)
             ui_line(UI_MARGIN, 4, WIDTH, name(&chosen), CHAT_TEXT, CHAT_BG);
         } else {
             ui_clear();
-            ui_title(page == DEVICES ? "EasyMsg" : page == COMPARE ? name(&snapshot.pairing) : name(&chosen));
+            ui_title_text(page == DEVICES ? "EasyMsg" : page == COMPARE ? name(&snapshot.pairing) : name(&chosen));
         }
         page_changed = false;
     }
@@ -340,14 +391,14 @@ static void draw(void *context, bool new_page)
         break;
     case COMPARE:
         ESP_ERROR_CHECK(display_text_scaled(84, 36, snapshot.code, 2, UI_ACCENT, UI_BG));
-        ui_row(UI_MARGIN, 70, WIDTH, 20, "Reject", selection == 0);
-        ui_row(UI_MARGIN, 92, WIDTH, 20, "Codes match", selection == 1);
+        ui_row(UI_MARGIN, 70, WIDTH, 20, ui_tr("Reject"), selection == 0);
+        ui_row(UI_MARGIN, 92, WIDTH, 20, ui_tr("Codes match"), selection == 1);
         line(117, snapshot.notice ? snapshot.notice : "", UI_MUTED);
         break;
     case DEVICE_MENU: {
         static const char *const choices[] = {"Messages", "Delete device"};
         for (unsigned i = 0; i < 2; ++i) {
-            ui_row(UI_MARGIN, 27 + 24 * i, WIDTH, 23, choices[i], i == selection);
+            ui_row(UI_MARGIN, 27 + 24 * i, WIDTH, 23, ui_tr(choices[i]), i == selection);
         }
         line(117, notice ? notice : connected(&snapshot, chosen.id) ? "Connected" : "Offline", UI_MUTED);
         break;
@@ -356,17 +407,17 @@ static void draw(void *context, bool new_page)
         draw_messages(&snapshot, redraw);
         break;
     case COMPOSE:
-        text_editor_draw(&draft, false, notice);
+        text_editor_draw(&draft, false, ui_tr(notice));
         break;
     case DISCARD:
         line(31, "Discard unsent draft?", UI_ACCENT);
-        ui_row(UI_MARGIN, 59, WIDTH, 23, "Keep editing", selection == 0);
-        ui_row(UI_MARGIN, 86, WIDTH, 23, "Discard", selection == 1);
+        ui_row(UI_MARGIN, 59, WIDTH, 23, ui_tr("Keep editing"), selection == 0);
+        ui_row(UI_MARGIN, 86, WIDTH, 23, ui_tr("Discard"), selection == 1);
         break;
     case DELETE_DEVICE:
         line(31, "Delete this device?", UI_ACCENT);
-        ui_row(UI_MARGIN, 59, WIDTH, 23, "Keep device", selection == 0);
-        ui_row(UI_MARGIN, 86, WIDTH, 23, "Delete device", selection == 1);
+        ui_row(UI_MARGIN, 59, WIDTH, 23, ui_tr("Keep device"), selection == 0);
+        ui_row(UI_MARGIN, 86, WIDTH, 23, ui_tr("Delete device"), selection == 1);
         break;
     }
 }
@@ -464,9 +515,7 @@ static app_action_t input(void *context, button_event_t event)
         } else if (move) {
             selection ^= 1;
         } else if (select && selection == 0) {
-            older = 0;
-            message_offset = 0;
-            go(MESSAGES);
+            open_messages();
         } else if (select) {
             go(DELETE_DEVICE);
         }
@@ -476,6 +525,9 @@ static app_action_t input(void *context, button_event_t event)
         } else if (back) {
             go(DEVICE_MENU);
         } else if (event == BUTTON_EVENT_LEFT_TAP || event == BUTTON_EVENT_LEFT_HOLD) {
+            if (move_to_newer()) {
+                return APP_REDRAW;
+            }
             if (draft.length && strcmp(draft_peer, chosen.id)) {
                 discard_closes = false;
                 go(DISCARD);
@@ -483,15 +535,8 @@ static app_action_t input(void *context, button_event_t event)
                 strcpy(draft_peer, chosen.id);
                 go(COMPOSE);
             }
-        } else if (event == BUTTON_EVENT_RIGHT_TAP) {
-            easymsg_message_t message;
-            if (next_offset) {
-                message_offset = next_offset;
-            } else if (easymsg_service_read(chosen.id, older + 1, &message)) {
-                ++older;
-            }
-        } else if (event == BUTTON_EVENT_RIGHT_HOLD) {
-            previous_message_screen();
+        } else if (event == BUTTON_EVENT_RIGHT_TAP || event == BUTTON_EVENT_RIGHT_HOLD) {
+            move_to_older();
         }
     }
     return back || select || move ? APP_REDRAW : APP_KEEP;
@@ -499,3 +544,23 @@ static app_action_t input(void *context, button_event_t event)
 
 const app_t easymsg_app = {.name = "EasyMsg", .open = open_app, .close = close_app, .input = input, .draw = draw,
                           .button_lifecycle = true, .private_input = true};
+
+#if CONFIG_TINYPC_NETWORK_TESTS
+#include <assert.h>
+#include "esp_log.h"
+
+void easymsg_app_test_history(void)
+{
+    open_messages();
+    older = 2;
+    next_offset = 72;
+    assert(input(NULL, BUTTON_EVENT_LEFT_TAP) == APP_REDRAW && page == MESSAGES &&
+           older == 2 && message_offset == 72);
+    next_offset = 0;
+    assert(input(NULL, BUTTON_EVENT_LEFT_TAP) == APP_REDRAW && page == MESSAGES && older == 1);
+    assert(input(NULL, BUTTON_EVENT_LEFT_HOLD) == APP_REDRAW && page == MESSAGES && older == 0);
+    text_editor_start_ascii(&draft, TEXT_EDITOR_LIMIT);
+    assert(input(NULL, BUTTON_EVENT_LEFT_TAP) == APP_REDRAW && page == COMPOSE);
+    ESP_LOGI("easymsg", "CHAT_SCROLL_BEFORE_COMPOSE_PASS");
+}
+#endif

@@ -3,6 +3,8 @@
 #include "sdkconfig.h"
 #include "storage.h"
 
+enum { RECORD_VERSION = 2 };
+
 const duel_opponent_t duel_opponents[] = {
     {"풋내기", 369, 310, 620}, {"떠돌이", 360, 185, 390}, {"베테랑", 210, 115, 265},
     {"검은 종지기", 30, 108, 178}, {"황혼의 장미", 20, 74, 135},
@@ -70,23 +72,36 @@ void duel_record_finish(duel_record_t *record, bool won)
     record->pending = 0;
 }
 
+void duel_record_reaction(duel_record_t *record, int64_t reaction_us)
+{
+    if (reaction_us >= 0 && reaction_us < UINT32_MAX) {
+        uint32_t encoded = (uint32_t)reaction_us + 1;
+        if (!record->fastest_plus_one || encoded < record->fastest_plus_one) {
+            record->fastest_plus_one = encoded;
+        }
+    }
+}
+
 esp_err_t duel_record_load(duel_record_t *record, const char *file)
 {
     duel_record_t saved = {0};
     size_t size;
     esp_err_t result = storage_read(file, &saved, sizeof(saved), &size);
     if (result == ESP_ERR_NOT_FOUND) {
-        *record = (duel_record_t){.version = 1};
+        *record = (duel_record_t){.version = RECORD_VERSION};
         return ESP_OK;
     }
     if (result != ESP_OK) {
         return result;
     }
     const uint32_t rare = ((1u << DUEL_OPPONENTS) - 1) ^ ((1u << DUEL_RARE_FIRST) - 1);
-    if (size != sizeof(saved) || saved.version != 1 || saved.pending > 1 || saved.streak > saved.best ||
+    bool legacy = size == offsetof(duel_record_t, fastest_plus_one) && saved.version == 1;
+    bool current = size == sizeof(saved) && saved.version == RECORD_VERSION;
+    if ((!legacy && !current) || saved.pending > 1 || saved.streak > saved.best ||
         saved.best > saved.wins || (saved.discovered & ~rare)) {
         return ESP_ERR_INVALID_STATE;
     }
+    saved.version = RECORD_VERSION;
     *record = saved;
     return ESP_OK;
 }
@@ -117,7 +132,7 @@ void quickdraw_rank_test(void)
         assert(record.streak == 100 && record.wins == 101 && record.discovered == (1u << 6) && !record.pending);
         ESP_LOGI("quickdraw-test", "RANK_REBOOT_PERSISTED_PASS");
     }
-    record = (duel_record_t){.version = 1, .streak = 1, .best = 1, .wins = 1};
+    record = (duel_record_t){.version = RECORD_VERSION, .streak = 1, .best = 1, .wins = 1};
     unsigned outlaw = duel_opponent_at(999);
     assert(outlaw == 6 && duel_opponents[outlaw].first_ms == 1);
     duel_record_start(&record, outlaw);
@@ -136,5 +151,21 @@ void quickdraw_rank_test(void)
     assert(duel_rank_at(record.streak) == 5 && record.wins == 101);
     ESP_ERROR_CHECK(duel_record_save(&record, file));
     ESP_LOGI("quickdraw-test", "RANK_99_TO_100_PASS");
+
+    static const char legacy[] = "quickdraw-speed-test.v1";
+    record.version = 1;
+    ESP_ERROR_CHECK(storage_replace(legacy, &record, offsetof(duel_record_t, fastest_plus_one)));
+    ESP_ERROR_CHECK(duel_record_load(&record, legacy));
+    assert(record.version == RECORD_VERSION && record.best == 100 && !record.fastest_plus_one);
+    duel_record_reaction(&record, -1);
+    assert(!record.fastest_plus_one);
+    duel_record_reaction(&record, 165321);
+    duel_record_reaction(&record, 180000);
+    duel_record_reaction(&record, 154000);
+    assert(record.fastest_plus_one == 154001);
+    ESP_ERROR_CHECK(duel_record_save(&record, legacy));
+    ESP_ERROR_CHECK(duel_record_load(&record, legacy));
+    assert(record.fastest_plus_one == 154001 && record.best == 100);
+    ESP_LOGI("quickdraw-test", "FASTEST_REACTION_AND_MIGRATION_PASS");
 }
 #endif
