@@ -437,6 +437,9 @@ static void disconnected(uint16_t reason)
     system_clock_network(false);
     switch (reason) {
     case WIFI_REASON_AUTH_EXPIRE:
+        current.notice = "Authentication timed out";
+        queue_retry();
+        break;
     case WIFI_REASON_AUTH_FAIL:
     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
     case WIFI_REASON_HANDSHAKE_TIMEOUT:

@@ -84,7 +84,7 @@ const char *ui_tr(const char *text)
         {"Forget this network", "이 네트워크 삭제"}, {"Cancel", "취소"}, {"Password draft", "비밀번호 초안"},
         {"No saved networks", "저장된 네트워크 없음"}, {"Scanning 2.4 GHz...", "2.4 GHz 검색 중"},
         {"No networks found", "네트워크 없음"}, {"Password is full", "비밀번호 한도 초과"},
-        {"Authentication failed", "인증 실패"}, {"Wi-Fi is off", "Wi-Fi 꺼짐"},
+        {"Authentication failed", "인증 실패"}, {"Authentication timed out", "인증 응답 시간 초과"}, {"Wi-Fi is off", "Wi-Fi 꺼짐"},
         {"Turn Wi-Fi on first", "Wi-Fi를 먼저 켜세요"}, {"Wi-Fi busy or unavailable", "Wi-Fi 사용 불가"},
         {"Security mode not supported", "지원하지 않는 보안 방식"}, {"Files unavailable", "저장소 사용 불가"},
         {"Resume saved game", "저장된 대국 이어하기"}, {"New vs CPU - easy", "CPU 대국 쉬움"},
