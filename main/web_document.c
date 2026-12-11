@@ -551,6 +551,8 @@ static bool chrome_tag(const html_reader_t *reader, const char *tag, const char 
         "skip-link", "skip-to-content", "screen-reader", "visually-hidden", "sr-only",
     };
     static const char *const wiki[] = {
+        "p-lang", "mw-portlet-lang", "interlanguage-link", "mw-interlanguage-selector",
+        "langlinks", "language-selector", "language-switcher", "uls-language-list",
         "reference", "references", "reflist", "refbegin", "mw-ref", "mw-editsection", "mw-jump-link",
         "vector-page-tools", "vector-language", "navbox", "catlinks", "mw-normal-catlinks",
         "toc", "toclimit", "hatnote", "sistersitebox", "authority-control", "portalbox",

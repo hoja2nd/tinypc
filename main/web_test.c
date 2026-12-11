@@ -61,6 +61,13 @@ static size_t marker_bytes(const web_document_t *doc, const char *const markers[
     return bytes;
 }
 
+static bool wiki_language_sample_hidden(const web_document_t *doc)
+{
+    const char *const language_labels[4] = {"Català", "Čeština", "Bahasa Indonesia", "Tiếng Việt"};
+    unsigned hits;
+    return marker_bytes(doc, language_labels, &hits) == 0;
+}
+
 void web_test_compare_reading(void)
 {
     web_document_t *doc = calloc(1, sizeof(*doc));
@@ -87,6 +94,10 @@ void web_test_compare_reading(void)
                  chrome, (unsigned)junk, (unsigned)heap_caps_get_free_size(caps),
                  (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps),
                  (unsigned)(total - available), wifi_service_status(), error);
+        if (ok && !strcmp(reading_cases[i].name, "wiki")) {
+            ESP_LOGI(TAG, "WIKIPEDIA_ESP32_LANGUAGE_MENU_%s",
+                     doc->link_count && wiki_language_sample_hidden(doc) ? "PASS" : "FAIL");
+        }
     }
     web_document_reset(doc);
     free(doc);
@@ -100,16 +111,16 @@ void web_test_reading(void)
     assert(doc && reader);
     html_reader_init(reader, doc);
     reader->wikipedia = true;
-    const char start[] = "<html class='vector-feature-toc-pinned'><body><header>Header</header><p>Outer</p><main><nav>Menu</nav>"
-                         "<article><h1>본문</h1><p>내용";
+    static const char start[] = "<html class='vector-feature-toc-pinned'><body><header>Header</header><p>Outer</p><main><nav>Menu</nav>"
+                                "<article><h1>본문</h1><p>내용";
     html_reader_read(reader, start, sizeof(start) - 1, false);
     for (unsigned i = 0; i < 600; ++i) {
         html_reader_read(reader, " twelve bytes", sizeof(" twelve bytes") - 1, false);
     }
-    const char end[] = "</p><div id='cookie-banner'><div>Cookie test noise</div></div>"
-                       "<h2>표</h2><table><tr><th>종류</th><td>기기</td></tr></table>"
-                       "<p>마지막 <a href='/article'>문서 링크</a></p><img src='image.png'>"
-                       "</article></main><footer>Footer</footer></body></html>";
+    static const char end[] = "</p><div id='cookie-banner'><div>Cookie test noise</div></div>"
+                              "<h2>표</h2><table><tr><th>종류</th><td>기기</td></tr></table>"
+                              "<p>마지막 <a href='/article'>문서 링크</a></p><img src='image.png'>"
+                              "</article></main><footer>Footer</footer></body></html>";
     html_reader_read(reader, end, sizeof(end) - 1, false);
     html_reader_finish(reader);
     char tail[192];
@@ -120,9 +131,26 @@ void web_test_reading(void)
     assert(!strstr(tail, "Footer") && doc->image_count == 1 && doc->link_count == 1 && !doc->clipped);
     web_document_reset(doc);
     html_reader_init(reader, doc);
-    const char generic[] = "<div><a href='/one'>Home</a> <a href='/two'>Products</a></div>"
-                           "<div><h2>Real title</h2><p>A short paragraph with an <a href='/ref'>internal link</a>.</p>"
-                           "<div role='complementary'><p>Unwanted sidebar paragraph</p></div></div>";
+    reader->wikipedia = true;
+    static const char wiki_page[] = "<main><h1>서울특별시</h1>"
+                                    "<div id='p-lang-btn' class='vector-dropdown mw-portlet-lang'>"
+                                    "<div class='vector-dropdown-content'><ul><li><a href='https://de.wikipedia.org/wiki/Seoul'>"
+                                    "Deutsch</a></li></ul><a href='/language-edit'>언어 링크 편집</a></div></div>"
+                                    "<ul><li class='interlanguage-link'><a href='/wiki/S%C3%A9oul'>Français</a></li></ul>"
+                                    "<table class='infobox'><tr><th>국가</th><td>대한민국</td></tr></table>"
+                                    "<p>서울특별시는 <a href='/wiki/한강'>한강</a>이 흐르는 도시다.</p></main>";
+    for (size_t offset = 0; offset < sizeof(wiki_page) - 1; ++offset) {
+        html_reader_read(reader, wiki_page + offset, 1, false);
+    }
+    html_reader_finish(reader);
+    assert(!strcmp(doc->body, "\x01" "서울특별시\n국가 | 대한민국\n서울특별시는 한강이 흐르는 도시다."));
+    assert(doc->link_count == 1 && !strcmp(doc->links[0].href, "/wiki/한강"));
+    ESP_LOGI(TAG, "WIKIPEDIA_LANGUAGE_MENU_FIXTURE_PASS");
+    web_document_reset(doc);
+    html_reader_init(reader, doc);
+    static const char generic[] = "<div><a href='/one'>Home</a> <a href='/two'>Products</a></div>"
+                                  "<div><h2>Real title</h2><p>A short paragraph with an <a href='/ref'>internal link</a>.</p>"
+                                  "<div role='complementary'><p>Unwanted sidebar paragraph</p></div></div>";
     html_reader_read(reader, generic, sizeof(generic) - 1, false);
     html_reader_finish(reader);
     assert(strstr(doc->body, "Real title") && strstr(doc->body, "internal link") &&
@@ -330,6 +358,8 @@ void web_test_run(bool local_fixtures)
         ESP_LOGI(TAG, "WIKIPEDIA_SITE_SEARCH_PASS hits=%u text=%u heap=%u minimum=%u largest=%u",
                  results->count, (unsigned)doc->text_size, (unsigned)heap_caps_get_free_size(caps),
                  (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
+        ESP_LOGI(TAG, "WIKIPEDIA_SEOUL_LANGUAGE_MENU_%s",
+                 doc->link_count && wiki_language_sample_hidden(doc) ? "PASS" : "FAIL");
     } else {
         ESP_LOGW(TAG, "WIKIPEDIA_SITE_SEARCH_MISSING %s", error);
     }
