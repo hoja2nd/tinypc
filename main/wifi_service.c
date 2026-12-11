@@ -366,6 +366,8 @@ static bool start_radio(void)
     return true;
 }
 
+static void queue_retry(void);
+
 static void launch_target(void)
 {
     wifi_config_t config = {0};
@@ -388,6 +390,7 @@ static void launch_target(void)
         connect_deadline = esp_timer_get_time() + CONNECT_TIMEOUT_MS * 1000LL;
     } else {
         ESP_LOGW(TAG, "CONNECT_FAILED error=%s", esp_err_to_name(err));
+        queue_retry();
     }
 }
 
@@ -451,9 +454,12 @@ static void disconnected(uint16_t reason)
         current.notice = "Authentication timed out";
         queue_retry();
         break;
-    case WIFI_REASON_AUTH_FAIL:
     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
     case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        current.notice = "Authentication timed out";
+        queue_retry();
+        break;
+    case WIFI_REASON_AUTH_FAIL:
         current.notice = "Authentication failed";
         break;
     case WIFI_REASON_NO_AP_FOUND:

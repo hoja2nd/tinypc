@@ -42,7 +42,7 @@ const char *ui_tr(const char *text)
         {"Hold either  Page actions", "한쪽 길게  페이지 메뉴"}, {"Tap left/right  Turn page", "좌우 짧게  페이지 넘김"},
         {"Right  Read older", "오른쪽  이전 메시지"}, {"Left  Scroll down", "왼쪽  아래로 이동"},
         {"Left at bottom  Type", "맨 아래 왼쪽  입력"}, {"Hold both in chat  Retry", "대화 중 양쪽 길게  재시도"},
-        {"Chess", "체스"}, {"Quickdraw", "퀵드로우"}, {"Web", "웹"}, {"Search", "검색"}, {"Presets", "프리셋"},
+        {"Games", "게임"}, {"Chess", "체스"}, {"Quickdraw", "퀵드로우"}, {"Web", "웹"}, {"Search", "검색"}, {"Presets", "프리셋"},
         {"Suggestions", "자동완성"}, {"Edit", "편집"}, {"Edit presets", "프리셋 편집"}, {"Edit site", "사이트 편집"},
         {"Site name", "사이트 이름"}, {"Site URL", "사이트 주소"}, {"Move site", "순서 변경"}, {"Delete site", "사이트 삭제"},
         {"Loading", "불러오는 중"}, {"Page", "페이지"}, {"Page actions", "페이지 메뉴"}, {"Page links", "페이지 링크"},

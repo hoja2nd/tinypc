@@ -19,7 +19,8 @@
 #include "system_clock.h"
 #include "wifi_service.h"
 
-enum { RECEIVE_LIMIT = 131072, REDIRECT_LIMIT = 3, REQUEST_MS = 14000, CONNECT_MS = 8000, CHUNK = 1024 };
+enum { SEARCH_BYTES = 128 * 1024, RECEIVE_LIMIT = 512 * 1024, REDIRECT_LIMIT = 3,
+       REQUEST_MS = 16000, CONNECT_MS = 8000, CHUNK = 1024 };
 
 static bool parse_url(const char *url, struct http_parser_url *parts)
 {
@@ -188,9 +189,21 @@ web_site_t web_search_site(const char *address)
 bool web_site_search_url(web_site_t site, const char *query, char address[WEB_URL_LIMIT + 1])
 {
     if (site == WEB_SITE_WIKIPEDIA) {
-        return query_url("https://ko.wikipedia.org/w/index.php?search=", query, address);
+        return query_url("https://ko.wikipedia.org/w/index.php?fulltext=1&search=", query, address);
     }
     return site == WEB_SITE_DDG && web_search_url(query, address);
+}
+
+static bool wiki_host(const char *address)
+{
+    struct http_parser_url parts;
+    if (!parse_url(address, &parts)) {
+        return false;
+    }
+    const char suffix[] = ".wikipedia.org";
+    unsigned length = parts.field_data[UF_HOST].len;
+    return length > sizeof(suffix) - 1 &&
+           !strncasecmp(address + parts.field_data[UF_HOST].off + length - sizeof(suffix) + 1, suffix, sizeof(suffix) - 1);
 }
 
 static int hex_digit(unsigned char byte)
@@ -292,6 +305,11 @@ typedef struct {
     bool done;
 } response_t;
 
+static size_t receive_limit(const response_t *response)
+{
+    return response->html.search && !response->html.wikipedia ? SEARCH_BYTES : RECEIVE_LIMIT;
+}
+
 static void store_header(response_t *response)
 {
     response->field[response->field_size] = '\0';
@@ -379,7 +397,7 @@ static int headers_done(http_parser *parser)
     }
     if (response->html.search && (response->status == 202 || response->status == 403 ||
                                  response->status == 429 || response->status == 503)) {
-        response->error = "DuckDuckGo restricted access";
+        response->error = response->html.wikipedia ? "Wikipedia restricted access" : "DuckDuckGo restricted access";
     }
     if (response->format && parser->content_length != UINT64_MAX && parser->content_length > WEB_IMAGE_INPUT_LIMIT) {
         response->error = "Image exceeds 32 KiB limit";
@@ -421,7 +439,7 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
         response->body_bytes = needed;
         return 0;
     }
-    size_t amount = RECEIVE_LIMIT - response->body_bytes;
+    size_t amount = receive_limit(response) - response->body_bytes;
     amount = length < amount ? length : amount;
     html_reader_read(&response->html, bytes, amount, response->plain);
     response->body_bytes += amount;
@@ -431,7 +449,7 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
     } else if (amount < length) {
         response->html.document->clipped = true;
         response->done = true;
-    } else if ((response->html.document->clipped && (response->plain || response->html.primary[0])) ||
+    } else if (response->html.document->clipped ||
                (response->html.primary[0] && !response->html.primary_depth && response->html.body_size)) {
         response->done = true;
     }
@@ -565,7 +583,7 @@ static const char *request(response_t *response, const char *address, int64_t de
                 if (!result) {
                     break;
                 }
-                if (!response->done && received >= RECEIVE_LIMIT + 8192) {
+                if (!response->done && received >= receive_limit(response) + 8192) {
                     error = "Response size limit";
                     break;
                 }
@@ -591,7 +609,7 @@ static const char *request(response_t *response, const char *address, int64_t de
     return "Request timed out or cancelled";
 }
 
-static bool fetch(web_document_t *document, web_search_results_t *search, const char *address,
+static bool fetch(response_t *response, web_document_t *document, web_search_results_t *search, const char *address,
                   const atomic_bool *cancelled, char error[64])
 {
     if (wifi_service_status() != WIFI_STATUS_CONNECTED) {
@@ -601,43 +619,69 @@ static bool fetch(web_document_t *document, web_search_results_t *search, const 
     int64_t deadline = esp_timer_get_time() + REQUEST_MS * 1000LL;
     char search_address[WEB_URL_LIMIT + 1];
     if (document) {
-        free(document->image.pixels);
-        memset(document, 0, sizeof(*document));
+        web_document_reset(document);
     } else {
         memset(search, 0, sizeof(*search));
     }
     char *current = document ? document->address : search_address;
     strcpy(current, address);
     for (unsigned attempt = 0; attempt <= REDIRECT_LIMIT; ++attempt) {
-        response_t response = {0};
+        memset(response, 0, sizeof(*response));
         if (document) {
-            html_reader_init(&response.html, document);
+            html_reader_init(&response->html, document);
+            response->html.wikipedia = wiki_host(current);
         } else {
-            html_search_init(&response.html, search);
+            html_search_init(&response->html, search);
+            if (wiki_host(current)) {
+                html_search_wikipedia(&response->html);
+            }
         }
-        const char *failure = request(&response, current, deadline, cancelled);
-        if (document && !failure && response.format && response.status >= 200 && response.status < 300) {
-            failure = web_image_decode(&document->image, response.format, response.encoded, response.body_bytes, cancelled);
+        const char *failure = request(response, current, deadline, cancelled);
+        if (document && !failure && response->format && response->status >= 200 && response->status < 300) {
+            failure = web_image_decode(&document->image, response->format, response->encoded, response->body_bytes, cancelled);
         }
-        free(response.encoded);
+        free(response->encoded);
         if (failure) {
+            html_reader_abort(&response->html);
+            if (document) {
+                web_document_reset(document);
+            }
             snprintf(error, 64, "%s", failure);
             return false;
         }
-        if (!redirect(response.status)) {
-            if (response.status < 200 || response.status >= 300) {
-                snprintf(error, 64, "HTTP status %u", response.status);
+        if (!redirect(response->status)) {
+            if (response->status < 200 || response->status >= 300) {
+                snprintf(error, 64, "HTTP status %u", response->status);
                 return false;
             }
             if (search && (search->blocked || search->count == 0)) {
                 strcpy(error, search->blocked ? "DuckDuckGo challenge" : "No search results");
                 return false;
             }
-            html_reader_finish(&response.html);
+            if (search && response->html.wikipedia) {
+                unsigned valid = 0;
+                for (unsigned i = 0; i < search->count; ++i) {
+                    char resolved[WEB_URL_LIMIT + 1];
+                    if (web_resolve(current, search->items[i].url, resolved)) {
+                        search->items[valid] = search->items[i];
+                        strcpy(search->items[valid++].url, resolved);
+                    }
+                }
+                search->count = valid;
+                if (!valid) {
+                    strcpy(error, "No search results");
+                    return false;
+                }
+            }
+            html_reader_finish(&response->html);
+            if (document && !document->text_size && !document->image.pixels) {
+                strcpy(error, "No readable text");
+                return false;
+            }
             return true;
         }
         char next[WEB_URL_LIMIT + 1];
-        if (!web_resolve(current, response.location, next)) {
+        if (!web_resolve(current, response->location, next)) {
             strcpy(error, "Unsupported redirect address");
             return false;
         }
@@ -651,12 +695,25 @@ static bool fetch(web_document_t *document, web_search_results_t *search, const 
     return false;
 }
 
+static bool fetch_with_response(web_document_t *document, web_search_results_t *search, const char *address,
+                                const atomic_bool *cancelled, char error[64])
+{
+    response_t *response = malloc(sizeof(*response));
+    if (!response) {
+        strcpy(error, "Out of memory");
+        return false;
+    }
+    bool ok = fetch(response, document, search, address, cancelled, error);
+    free(response);
+    return ok;
+}
+
 bool web_fetch(web_document_t *document, const char *address, const atomic_bool *cancelled, char error[64])
 {
-    return fetch(document, NULL, address, cancelled, error);
+    return fetch_with_response(document, NULL, address, cancelled, error);
 }
 
 bool web_search_fetch(web_search_results_t *results, const char *address, const atomic_bool *cancelled, char error[64])
 {
-    return fetch(NULL, results, address, cancelled, error);
+    return fetch_with_response(NULL, results, address, cancelled, error);
 }

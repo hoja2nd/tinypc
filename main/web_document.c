@@ -4,14 +4,73 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
+#include "storage.h"
 
 enum { CAPTURE_NONE, CAPTURE_TITLE, CAPTURE_SNIPPET };
+static const char *const cache_names[] = {"webpage-0.tmp", "webpage-1.tmp", "webpage-2.tmp"};
+static atomic_uint cache_slots;
+
+void web_cache_cleanup(void)
+{
+    for (unsigned i = 0; i < sizeof(cache_names) / sizeof(cache_names[0]); ++i) {
+        storage_remove(cache_names[i]);
+    }
+}
+
+static void release_cache(web_document_t *doc)
+{
+    if (doc->cache_slot) {
+        unsigned slot = doc->cache_slot - 1;
+        storage_remove(cache_names[slot]);
+        atomic_fetch_and(&cache_slots, ~(1u << slot));
+        doc->cache_slot = 0;
+    }
+}
+
+void web_document_reset(web_document_t *doc)
+{
+    release_cache(doc);
+    free(doc->image.pixels);
+    memset(doc, 0, sizeof(*doc));
+}
+
+size_t web_body_read(const web_document_t *doc, size_t offset, char *buffer, size_t capacity)
+{
+    if (!capacity) {
+        return 0;
+    }
+    size_t size = 0;
+    if (offset < doc->text_size) {
+        size = doc->text_size - offset;
+        if (size >= capacity) {
+            size = capacity - 1;
+        }
+        size_t ram = offset < WEB_BODY_RAM ? WEB_BODY_RAM - offset : 0;
+        if (ram > size) {
+            ram = size;
+        }
+        memcpy(buffer, doc->body + (ram ? offset : 0), ram);
+        if (size > ram) {
+            FILE *file = doc->cache_slot ? storage_open(cache_names[doc->cache_slot - 1], "rb") : NULL;
+            size = ram + (file && !fseek(file, offset + ram - WEB_BODY_RAM, SEEK_SET) ?
+                          fread(buffer + ram, 1, size - ram, file) : 0);
+            if (file) {
+                fclose(file);
+            }
+        }
+    }
+    buffer[size] = '\0';
+    return size;
+}
+
+static void flush_block(html_reader_t *reader, bool end);
 
 static bool body_visible(const html_reader_t *reader)
 {
-    return !reader->head && !reader->suppress[0] && !reader->chrome_depth &&
+    return !reader->head && !reader->suppress[0] && !reader->chrome_depth && !reader->section_skip &&
            (!reader->primary[0] || reader->primary_depth);
 }
 
@@ -41,10 +100,11 @@ static void text_bytes(html_reader_t *reader, const char *bytes, size_t size)
     if (reader->title) {
         append(doc->title, &reader->title_size, WEB_TITLE_LIMIT, bytes, size);
     } else if (body_visible(reader)) {
-        if (size > WEB_BODY_LIMIT - reader->body_size) {
-            doc->clipped = true;
+        if (reader->block_size > sizeof(reader->block) - 8 && ((unsigned char)*bytes & 0xc0) != 0x80) {
+            flush_block(reader, false);
         }
-        append(doc->body, &reader->body_size, WEB_BODY_LIMIT, bytes, size);
+        append(reader->block, &reader->block_size, sizeof(reader->block) - 1, bytes, size);
+        reader->block_links_text += reader->in_link ? size : 0;
         if (reader->link >= 0) {
             char *label = doc->links[reader->link].label;
             append(label, &reader->label_size, sizeof(doc->links[0].label) - 1, bytes, size);
@@ -69,18 +129,17 @@ static void space(html_reader_t *reader, char byte)
         }
         return;
     }
-    const char *value = reader->title ? reader->document->title : reader->document->body;
-    size_t length = reader->title ? reader->title_size : reader->body_size;
-    if (!length || value[length - 1] == '\n') {
-        return;
-    }
-    if (value[length - 1] == ' ') {
-        if (byte == '\n') {
-            reader->document->body[length - 1] = '\n';
+    if (byte == '\n' && !reader->title) {
+        if (body_visible(reader)) {
+            flush_block(reader, true);
         }
         return;
     }
-    text_bytes(reader, &byte, 1);
+    const char *value = reader->title ? reader->document->title : reader->block;
+    size_t length = reader->title ? reader->title_size : reader->block_size;
+    if (length && value[length - 1] != ' ') {
+        text_bytes(reader, " ", 1);
+    }
 }
 
 static size_t encode_utf8(uint32_t code, char bytes[4])
@@ -114,6 +173,7 @@ static size_t decode_entity(const char *name, char value[4])
 {
     static const struct { const char *name; char byte; } named[] = {
         {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", ' '},
+        {"ndash", '-'}, {"mdash", '-'}, {"lsquo", '\''}, {"rsquo", '\''}, {"ldquo", '"'}, {"rdquo", '"'},
     };
     if (name[0] == '#') {
         bool hex = name[1] == 'x' || name[1] == 'X';
@@ -218,7 +278,7 @@ static bool class_contains(const char *value, size_t length, const char *token)
 
 static void trim_field(char *text, size_t size)
 {
-    while (size && text[size - 1] == ' ') {
+    while (size && (text[size - 1] == ' ' || text[size - 1] == '\n')) {
         --size;
     }
     if (size && (unsigned char)text[size - 1] >= 0x80) {
@@ -235,11 +295,118 @@ static void trim_field(char *text, size_t size)
     text[size] = '\0';
 }
 
+static void append_body(html_reader_t *reader, const char *text, size_t size)
+{
+    web_document_t *doc = reader->document;
+    if (size > WEB_BODY_LIMIT - reader->body_size || reader->cache_error) {
+        doc->clipped = true;
+        return;
+    }
+    size_t ram = reader->body_size < WEB_BODY_RAM ? WEB_BODY_RAM - reader->body_size : 0;
+    if (ram > size) {
+        ram = size;
+    }
+    if (ram) {
+        append(doc->body, &reader->body_size, WEB_BODY_RAM, text, ram);
+    }
+    if (ram == size) {
+        return;
+    }
+    if (!reader->cache) {
+        for (unsigned i = 0; i < sizeof(cache_names) / sizeof(cache_names[0]); ++i) {
+            if (!(atomic_fetch_or(&cache_slots, 1u << i) & (1u << i))) {
+                doc->cache_slot = i + 1;
+                reader->cache = storage_open(cache_names[i], "wb");
+                break;
+            }
+        }
+    }
+    if (reader->cache && fwrite(text + ram, 1, size - ram, reader->cache) == size - ram) {
+        reader->body_size += size - ram;
+    } else {
+        reader->cache_error = true;
+        doc->clipped = true;
+    }
+}
+
+static void flush_block(html_reader_t *reader, bool end)
+{
+    web_document_t *doc = reader->document;
+    size_t size = reader->block_size;
+    if (end) {
+        while (size && reader->block[size - 1] == ' ') {
+            --size;
+        }
+    }
+    if (size) {
+        if (reader->fallback_size + size + 1 < sizeof(reader->fallback)) {
+            append(reader->fallback, &reader->fallback_size, sizeof(reader->fallback) - 1, reader->block, size);
+            if (end) {
+                append(reader->fallback, &reader->fallback_size, sizeof(reader->fallback) - 1, "\n", 1);
+            }
+        }
+        bool prose = reader->block_links_text * 5 <= size * 3 &&
+                     (reader->word_block || (size >= 42 && size > reader->block_markup * 2));
+        bool keep = reader->continuation || reader->plain || reader->heading ||
+                    (reader->primary_depth && (reader->word_block || reader->list_item ||
+                     reader->block_links_text * 5 <= size * 3)) ||
+                    prose || (reader->list_item && reader->block_links_text < size);
+        if (keep) {
+            if (reader->heading && !reader->continuation) {
+                append_body(reader, "\x01", 1);
+            } else if (reader->list_item && !reader->continuation) {
+                append_body(reader, "- ", 2);
+            }
+            append_body(reader, reader->block, size);
+            if (end) {
+                append_body(reader, "\n", 1);
+            }
+        } else {
+            doc->link_count = reader->block_links;
+            doc->image_count = reader->block_images;
+            reader->link = -1;
+        }
+        reader->continuation = keep && !end;
+    } else if (end && reader->continuation) {
+        append_body(reader, "\n", 1);
+        reader->continuation = false;
+    }
+    reader->block_size = reader->block_links_text = reader->block_markup = 0;
+    reader->block_links = doc->link_count;
+    reader->block_images = doc->image_count;
+}
+
+void html_reader_abort(html_reader_t *reader)
+{
+    if (reader->cache) {
+        if (fclose(reader->cache)) {
+            reader->cache_error = true;
+        }
+        reader->cache = NULL;
+    }
+}
+
 void html_reader_finish(html_reader_t *reader)
 {
-    if (reader->document) {
-        trim_field(reader->document->body, reader->body_size);
-        trim_field(reader->document->title, reader->title_size);
+    web_document_t *doc = reader->document;
+    if (doc) {
+        flush_block(reader, true);
+        if (!reader->body_size && reader->fallback_size) {
+            trim_field(reader->fallback, reader->fallback_size);
+            append_body(reader, reader->fallback, strlen(reader->fallback));
+        }
+        html_reader_abort(reader);
+        if (reader->cache_error) {
+            release_cache(doc);
+            reader->body_size = strlen(doc->body);
+            doc->clipped = true;
+        }
+        if (reader->body_size <= WEB_BODY_RAM) {
+            trim_field(doc->body, reader->body_size);
+            reader->body_size = strlen(doc->body);
+        }
+        doc->text_size = reader->body_size;
+        trim_field(doc->title, reader->title_size);
     }
 }
 
@@ -297,6 +464,140 @@ static void search_tag(html_reader_t *reader, const char *tag, const char *attrs
     }
 }
 
+static void wiki_search_tag(html_reader_t *reader, const char *tag, const char *attrs, bool closing)
+{
+    web_search_results_t *results = reader->search;
+    if (results->count == WEB_SEARCH_LIMIT) {
+        return;
+    }
+    web_search_result_t *item = &results->items[results->count];
+    bool div = !strcmp(tag, "div");
+    bool link = !strcmp(tag, "a");
+    if (closing) {
+        if (reader->capture == CAPTURE_TITLE && link) {
+            trim_field(item->title, reader->title_size);
+            reader->capture = CAPTURE_NONE;
+        } else if (div && reader->wiki_search_depth && !--reader->wiki_search_depth &&
+                   reader->capture == CAPTURE_SNIPPET) {
+            trim_field(item->snippet, reader->body_size);
+            reader->capture = CAPTURE_NONE;
+        }
+        if (!strcmp(tag, "li") && item->url[0] && item->title[0]) {
+            ++results->count;
+            reader->capture = CAPTURE_NONE;
+            reader->wiki_search_depth = 0;
+        }
+        return;
+    }
+    size_t length;
+    const char *class = attribute(attrs, "class", &length);
+    if (div && class_contains(class, length, "mw-search-result-heading")) {
+        *item = (web_search_result_t){0};
+        reader->title_size = reader->body_size = 0;
+        reader->wiki_search_depth = 1;
+    } else if (div && class_contains(class, length, "searchresult") && item->title[0]) {
+        reader->capture = CAPTURE_SNIPPET;
+        reader->wiki_search_depth = 1;
+    } else if (div && reader->wiki_search_depth) {
+        ++reader->wiki_search_depth;
+    } else if (link && reader->wiki_search_depth && !item->url[0]) {
+        const char *href = attribute(attrs, "href", &length);
+        if (length >= 6 && length <= WEB_URL_LIMIT && !strncmp(href, "/wiki/", 6)) {
+            memcpy(item->url, href, length);
+            item->url[length] = '\0';
+            reader->capture = CAPTURE_TITLE;
+        }
+    }
+}
+
+static bool matches_attr(const char *value, size_t length, const char *phrase)
+{
+    size_t size = strlen(phrase);
+    for (size_t i = 0; i + size <= length; ++i) {
+        if ((!i || !isalnum((unsigned char)value[i - 1])) &&
+            (i + size == length || !isalnum((unsigned char)value[i + size])) &&
+            !strncasecmp(value + i, phrase, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool any_attr(const char *attrs, const char *const words[], size_t count)
+{
+    size_t size[5];
+    const char *value[] = {attribute(attrs, "id", &size[0]), attribute(attrs, "class", &size[1]),
+                           attribute(attrs, "role", &size[2]), attribute(attrs, "name", &size[3]),
+                           attribute(attrs, "data-container", &size[4])};
+    for (unsigned i = 0; i < sizeof(value) / sizeof(value[0]); ++i) {
+        for (size_t j = 0; j < count; ++j) {
+            if (matches_attr(value[i], size[i], words[j])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool chrome_tag(const html_reader_t *reader, const char *tag, const char *attrs)
+{
+    static const char *const chrome[] = {
+        "ads", "ad", "advert", "advertisement", "advertising", "adslot", "cookie", "consent",
+        "breadcrumb", "sidebar", "navigation", "navbar", "menubar", "masthead", "site-header", "site-footer",
+        "banner", "contentinfo", "complementary", "dialog", "modal", "newsletter", "paywall",
+        "sign-in", "signin", "login", "subscribe", "subscription", "recommended", "recommendation",
+        "recommendations", "related", "most-viewed", "social", "sharing", "share", "sharebutton",
+        "discussionmeta", "comments", "pagination",
+        "skip-link", "skip-to-content", "screen-reader", "visually-hidden", "sr-only",
+    };
+    static const char *const wiki[] = {
+        "reference", "references", "reflist", "refbegin", "mw-ref", "mw-editsection", "mw-jump-link",
+        "vector-page-tools", "vector-language", "navbox", "catlinks", "mw-normal-catlinks",
+        "toc", "toclimit", "hatnote", "sistersitebox", "authority-control", "portalbox",
+        "shortdescription", "metadata", "mw-indicators", "mw-empty-elt", "noprint",
+    };
+    size_t length;
+    const char *hidden = attribute(attrs, "aria-hidden", &length);
+    return !strcmp(tag, "nav") || !strcmp(tag, "form") || !strcmp(tag, "select") ||
+           !strcmp(tag, "aside") || !strcmp(tag, "footer") || !strcmp(tag, "button") ||
+           (!strcmp(tag, "header") && !reader->primary_depth) ||
+           (length == 4 && !strncasecmp(hidden, "true", length)) ||
+           any_attr(attrs, chrome, sizeof(chrome) / sizeof(chrome[0])) ||
+           (reader->wikipedia && any_attr(attrs, wiki, sizeof(wiki) / sizeof(wiki[0])));
+}
+
+static bool wiki_end_section(const char *attrs)
+{
+    static const char *const ids[] = {"See_also", "References", "Notes", "Citations", "Sources",
+                                     "Further_reading", "External_links", "같이_보기", "각주", "외부_링크", "참고_문헌"};
+    size_t length;
+    const char *id = attribute(attrs, "id", &length);
+    for (unsigned i = 0; id && i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        if (length == strlen(ids[i]) && !strncasecmp(id, ids[i], length)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void enter_primary(html_reader_t *reader, const char *tag)
+{
+    strcpy(reader->primary, tag);
+    reader->primary_depth = 1;
+    reader->section_skip = false;
+    html_reader_abort(reader);
+    release_cache(reader->document);
+    reader->cache_error = false;
+    reader->body_size = reader->block_size = reader->block_links_text = 0;
+    reader->block_links = reader->block_images = reader->block_markup = 0;
+    reader->heading = reader->list_item = reader->word_block = reader->continuation = false;
+    reader->document->body[0] = '\0';
+    reader->document->clipped = false;
+    reader->document->link_count = reader->document->image_count = 0;
+    reader->link = -1;
+    reader->in_link = false;
+}
+
 static void tag_end(html_reader_t *reader)
 {
     reader->tag[reader->tag_size] = '\0';
@@ -304,14 +605,17 @@ static void tag_end(html_reader_t *reader)
     bool closing = *name == '/';
     name += closing;
     size_t size = strcspn(name, " /\t\r\n");
-    if (!size || size > 8) {
+    if (!size || size > 16) {
         return;
     }
-    char tag[9];
+    char tag[17];
     for (size_t i = 0; i < size; ++i) {
         tag[i] = tolower((unsigned char)name[i]);
     }
     tag[size] = '\0';
+    if (!strcmp(tag, "html")) {
+        return;
+    }
     if (reader->suppress[0]) {
         if (closing && strcmp(tag, reader->suppress) == 0) {
             reader->suppress[0] = '\0';
@@ -324,26 +628,14 @@ static void tag_end(html_reader_t *reader)
             strcpy(reader->suppress, tag);
         }
     } else if (reader->search) {
-        search_tag(reader, tag, name + size, closing);
+        if (reader->wikipedia) {
+            wiki_search_tag(reader, tag, name + size, closing);
+        } else {
+            search_tag(reader, tag, name + size, closing);
+        }
     } else if (reader->chrome_depth) {
         if (!strcmp(tag, reader->chrome)) {
             reader->chrome_depth += closing ? -1 : 1;
-        }
-    } else if (!closing && (!strcmp(tag, "nav") || !strcmp(tag, "form") || !strcmp(tag, "select") ||
-               (!reader->primary_depth && (!strcmp(tag, "header") || !strcmp(tag, "footer") || !strcmp(tag, "aside"))))) {
-        strcpy(reader->chrome, tag);
-        reader->chrome_depth = 1;
-    } else if (!strcmp(tag, "main") || !strcmp(tag, "article")) {
-        if (!reader->primary[0] && !closing) {
-            strcpy(reader->primary, tag);
-            reader->primary_depth = 1;
-            reader->body_size = 0;
-            reader->document->body[0] = '\0';
-            reader->document->clipped = false;
-            reader->document->link_count = reader->document->image_count = 0;
-            reader->link = -1;
-        } else if (reader->primary_depth && !strcmp(reader->primary, tag)) {
-            reader->primary_depth += closing ? -1 : 1;
         }
     } else if (strcmp(tag, "head") == 0) {
         reader->head = !closing;
@@ -352,18 +644,84 @@ static void tag_end(html_reader_t *reader)
         reader->title = false;
     } else if (strcmp(tag, "title") == 0) {
         reader->title = !closing;
-    } else if (body_visible(reader) && strcmp(tag, "a") == 0) {
-        if (closing) {
-            reader->link = -1;
-        } else if (!reader->overflow) {
-            start_link(reader, name + size, false);
+    } else if (!reader->head && !reader->title) {
+        const char *attrs = name + size;
+        bool heading = size == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6';
+        bool paragraph = !strcmp(tag, "p") || !strcmp(tag, "pre") || !strcmp(tag, "blockquote");
+        bool list = !strcmp(tag, "li") || !strcmp(tag, "dt") || !strcmp(tag, "dd");
+        bool row = !strcmp(tag, "tr");
+        bool cell = !strcmp(tag, "td") || !strcmp(tag, "th");
+        bool boundary = heading || paragraph || list || row || !strcmp(tag, "div") ||
+                        !strcmp(tag, "section") || !strcmp(tag, "br") || !strcmp(tag, "article");
+        static const char *const void_tags = "|area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr|";
+        char needle[20];
+        snprintf(needle, sizeof(needle), "|%s|", tag);
+        bool void_tag = strstr(void_tags, needle) || (reader->tag_size && reader->tag[reader->tag_size - 1] == '/');
+        if (!closing && chrome_tag(reader, tag, attrs)) {
+            if (!void_tag) {
+                strcpy(reader->chrome, tag);
+                reader->chrome_depth = 1;
+            }
+            return;
         }
-    } else if (body_visible(reader) && !closing && !reader->overflow && strcmp(tag, "img") == 0) {
-        start_link(reader, name + size, true);
-    } else if (!reader->title && (strcmp(tag, "p") == 0 || strcmp(tag, "div") == 0 ||
-               strcmp(tag, "br") == 0 || strcmp(tag, "li") == 0 || strcmp(tag, "tr") == 0 ||
-               (size == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'))) {
-        space(reader, '\n');
+        if (reader->primary_depth && !strcmp(reader->primary, tag)) {
+            if (closing && reader->primary_depth == 1) {
+                flush_block(reader, true);
+            }
+            reader->primary_depth += closing ? -1 : 1;
+        } else if (!closing && reader->primary_depth && strcmp(reader->primary, "article") &&
+                   !strcmp(tag, "article") && reader->body_size < 512) {
+            enter_primary(reader, tag);
+        } else if (!closing && !reader->primary[0]) {
+            size_t length;
+            const char *role = attribute(attrs, "role", &length);
+            bool main = length == 4 && !strncasecmp(role, "main", length);
+            if (!strcmp(tag, "main") || !strcmp(tag, "article") ||
+                (main && (!strcmp(tag, "div") || !strcmp(tag, "section")))) {
+                enter_primary(reader, tag);
+            }
+        }
+        if (reader->wikipedia && !closing && (heading || (reader->heading && !strcmp(tag, "span")))) {
+            if (heading && tag[1] <= '2') {
+                reader->section_skip = false;
+            }
+            reader->section_skip |= wiki_end_section(attrs);
+            if (reader->section_skip) {
+                reader->block_size = 0;
+            }
+        }
+        if (!body_visible(reader)) {
+            return;
+        }
+        if (boundary) {
+            space(reader, '\n');
+            if (heading || paragraph || list || row) {
+                reader->heading = heading && !closing;
+                reader->list_item = list && !closing;
+                reader->word_block = (paragraph || row) && !closing;
+            }
+            if (row) {
+                reader->row_has_cell = false;
+            }
+        } else {
+            ++reader->block_markup;
+        }
+        if (cell && !closing) {
+            if (reader->row_has_cell && reader->block_size) {
+                space(reader, ' ');
+                text_bytes(reader, "| ", 2);
+            }
+            reader->word_block = true;
+            reader->row_has_cell = true;
+        } else if (!strcmp(tag, "a")) {
+            reader->link = -1;
+            reader->in_link = !closing;
+            if (!closing && !reader->overflow) {
+                start_link(reader, attrs, false);
+            }
+        } else if (!closing && !reader->overflow && !strcmp(tag, "img")) {
+            start_link(reader, attrs, true);
+        }
     }
 }
 
@@ -375,6 +733,11 @@ void html_reader_init(html_reader_t *reader, web_document_t *document)
 void html_search_init(html_reader_t *reader, web_search_results_t *results)
 {
     *reader = (html_reader_t){.search = results, .link = -1};
+}
+
+void html_search_wikipedia(html_reader_t *reader)
+{
+    reader->wikipedia = true;
 }
 
 static void html_byte(html_reader_t *reader, char byte)
@@ -456,11 +819,14 @@ static void html_byte(html_reader_t *reader, char byte)
 
 void html_reader_read(html_reader_t *reader, const char *bytes, size_t size, bool plain)
 {
+    reader->plain = plain;
     for (size_t i = 0; i < size; ++i) {
         char byte = bytes[i];
         if (!plain) {
             html_byte(reader, byte);
-        } else if (byte == '\n' || (unsigned char)byte >= 32) {
+        } else if (byte == '\n') {
+            space(reader, '\n');
+        } else if ((unsigned char)byte >= 32) {
             text_bytes(reader, &byte, 1);
         }
     }

@@ -1,5 +1,6 @@
 #include "web_app.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,8 @@
 #include "web_catalog.h"
 #include "web_fetch.h"
 
-enum { WIDTH = BOARD_LCD_WIDTH - 16, MENU_ROWS = 5, BACK_LIMIT = 4 };
+enum { WIDTH = BOARD_LCD_WIDTH - 16, MENU_ROWS = 5, BACK_LIMIT = 4, SCROLL_HISTORY = 32,
+       LINE_BYTES = WIDTH / 8 * 4 + 1, BODY_WINDOW = 768 };
 typedef enum { MENU, SEARCH, COMPLETIONS, PRESETS, EDIT_PRESETS, EDIT_SITE, SITE_NAME, SITE_URL, MOVE_SITE,
                DELETE_SITE, LOADING, PAGE, PAGE_ACTIONS, LINKS, RESULTS, DISCARD_DRAFT, SITE_HOME, SITE_SEARCH } view_t;
 typedef enum { OPEN_PAGE, FOLLOW_LINK, BACK_PAGE, RELOAD_PAGE, SEARCH_REQUEST, RESULT_TARGET, READ_PORTAL } navigation_t;
@@ -68,12 +70,41 @@ typedef struct {
     unsigned site_index;
     unsigned draft_index;
     size_t offset;
+    size_t scroll_history[SCROLL_HISTORY];
+    unsigned scroll_count;
     char notice[64];
+#if CONFIG_TINYPC_NETWORK_TESTS
+    bool test_flow;
+#endif
 } browser_t;
 
 #if CONFIG_TINYPC_NETWORK_TESTS
 static const char *const test_queries[] = {"ESP32", "Minecraft", "Wikipedia"};
 static atomic_uint test_query;
+static atomic_bool flow_requested;
+static atomic_bool flow_done;
+
+bool web_app_test_queue_flow(void)
+{
+    atomic_store(&flow_done, false);
+    atomic_store(&flow_requested, true);
+    return button_events_notify_app();
+}
+
+bool web_app_test_take_flow(void)
+{
+    return atomic_exchange(&flow_requested, false);
+}
+
+void web_app_test_finish_flow(void)
+{
+    atomic_store(&flow_done, true);
+}
+
+bool web_app_test_flow_done(void)
+{
+    return atomic_load(&flow_done);
+}
 
 bool web_app_test_queue_query(const char *query)
 {
@@ -91,11 +122,21 @@ static fetch_job_t *running;
 static fetch_job_t *finished;
 static portMUX_TYPE job_lock = portMUX_INITIALIZER_UNLOCKED;
 
+static bool remember(web_recent_t *history, const char *item, bool query)
+{
+#if CONFIG_TINYPC_NETWORK_TESTS
+    if (browser->test_flow) {
+        return true;
+    }
+#endif
+    return web_recent_record(history, item, query) == ESP_OK;
+}
+
 static void release_job(fetch_job_t *job)
 {
     if (job) {
         if (job->action != SEARCH_REQUEST) {
-            free(job->document.image.pixels);
+            web_document_reset(&job->document);
         }
         free(job);
     }
@@ -244,7 +285,8 @@ static void receive_page(void)
     }
     release_job(browser->current);
     browser->current = job;
-    browser->offset = offset < strlen(job->document.body) ? offset : 0;
+    browser->offset = offset < job->document.text_size ? offset : 0;
+    browser->scroll_count = 0;
     web_site_t portal = job->action == OPEN_PAGE && browser->loading_from != SITE_SEARCH ?
                         web_search_site(job->document.address) : WEB_SITE_NONE;
     if (portal == WEB_SITE_NONE) {
@@ -258,10 +300,10 @@ static void receive_page(void)
 #if CONFIG_TINYPC_NETWORK_TESTS
     if (job->action == RESULT_TARGET) {
         ESP_LOGI("web", "SEARCH_TARGET_VIEW text=%u image=%d",
-                 (unsigned)strlen(job->document.body), job->document.image.pixels != NULL);
+                 (unsigned)job->document.text_size, job->document.image.pixels != NULL);
     }
 #endif
-    if (web_recent_record(&browser->visited, job->document.address, false) != ESP_OK) {
+    if (!remember(&browser->visited, job->document.address, false)) {
         strcpy(browser->notice, "Address could not be saved");
     }
 }
@@ -414,9 +456,9 @@ static unsigned page_lines(void)
 static const char *next_body_line(const char *start, const char **visible_end)
 {
     const char *end = display_ui_next_line(start, WIDTH);
-    if (end > start && end[-1] != '\n' && *end && *end != ' ' && *end != '\n') {
+    if (end > start && isalnum((unsigned char)end[-1]) && isalnum((unsigned char)*end)) {
         const char *word = end;
-        while (word > start && word[-1] != ' ') {
+        while (word > start && (unsigned char)word[-1] < 128 && word[-1] != ' ') {
             --word;
         }
         if (word > start) {
@@ -436,6 +478,42 @@ static const char *next_body_line(const char *start, const char **visible_end)
     return end;
 }
 
+typedef struct {
+    const web_document_t *doc;
+    size_t offset;
+    size_t origin;
+    size_t size;
+    char buffer[BODY_WINDOW];
+} body_cursor_t;
+
+static bool body_line(body_cursor_t *cursor, char visible[LINE_BYTES], bool *heading)
+{
+    if (cursor->offset >= cursor->doc->text_size) {
+        return false;
+    }
+    size_t position = cursor->offset - cursor->origin;
+    if (!cursor->size || position + LINE_BYTES >= cursor->size) {
+        cursor->origin = cursor->offset;
+        cursor->size = web_body_read(cursor->doc, cursor->offset, cursor->buffer, sizeof(cursor->buffer));
+        position = 0;
+    }
+    if (position >= cursor->size) {
+        return false;
+    }
+    const char *start = cursor->buffer + position;
+    bool title = *start == WEB_HEADING;
+    start += title;
+    const char *end;
+    const char *next = next_body_line(start, &end);
+    cursor->offset += next - start + title;
+    if (visible) {
+        memcpy(visible, start, end - start);
+        visible[end - start] = '\0';
+        *heading = title;
+    }
+    return next > start || title;
+}
+
 static void draw_page(void)
 {
     const web_document_t *document = &browser->current->document;
@@ -446,26 +524,19 @@ static void draw_page(void)
         ESP_ERROR_CHECK(display_image(x, y, image->width, image->height, image->pixels));
         return;
     }
-    const char *text = document->body + browser->offset;
-    bool has_text = *text != '\0';
-    if (!has_text) {
-        text = ui_tr("No readable text");
-    }
+    body_cursor_t cursor = {.doc = document, .offset = browser->offset};
     int top = browser->reading ? 3 : 23;
     for (unsigned row = 0; row < page_lines(); ++row) {
-        char visible[WIDTH / 8 * 4 + 1];
-        const char *end;
-        const char *next = next_body_line(text, &end);
-        size_t size = end - text;
-        memcpy(visible, text, size);
-        visible[size] = '\0';
-        line(top + row * 16, visible, UI_TEXT, UI_BG);
-        text = next;
+        char visible[LINE_BYTES] = {0};
+        bool heading = false;
+        body_line(&cursor, visible, &heading);
+        line(top + row * 16, visible, heading ? UI_ACCENT : UI_TEXT, UI_BG);
     }
-    if (browser->notice[0] || document->clipped) {
+    ESP_ERROR_CHECK(display_fill(UI_MARGIN, 119, WIDTH, 16, UI_BG));
+    if (browser->notice[0] || (document->clipped && cursor.offset >= document->text_size)) {
         line(119, ui_tr(browser->notice[0] ? browser->notice : "Page excerpt"), UI_MUTED, UI_BG);
-    } else if (has_text) {
-        unsigned fill = WIDTH * (size_t)(text - document->body) / strlen(document->body);
+    } else if (document->text_size) {
+        unsigned fill = WIDTH * cursor.offset / document->text_size;
         ESP_ERROR_CHECK(display_fill(UI_MARGIN, 128, WIDTH, 2, UI_PANEL));
         if (fill) {
             ESP_ERROR_CHECK(display_fill(UI_MARGIN, 128, fill, 2, UI_ACCENT));
@@ -742,7 +813,14 @@ static void choose(void)
     }
     case PRESETS:
         if (selection < browser->presets.count) {
-            begin(browser->presets.entries[selection].url, OPEN_PAGE);
+            const char *url = browser->presets.entries[selection].url;
+            if (web_search_site(url) == WEB_SITE_WIKIPEDIA) {
+                browser->portal = WEB_SITE_WIKIPEDIA;
+                browser->portal_origin = PRESETS;
+                view(SITE_SEARCH);
+            } else {
+                begin(url, OPEN_PAGE);
+            }
         } else {
             view(EDIT_PRESETS);
             if (!browser->presets_writable) {
@@ -785,6 +863,7 @@ static void choose(void)
             view(LINKS);
         } else if (selection == 1) {
             browser->reading = !browser->reading;
+            browser->scroll_count = 0;
             view(PAGE);
         } else if (selection == 2) {
             begin(browser->current->document.address, RELOAD_PAGE);
@@ -821,7 +900,7 @@ static app_action_t edit(button_event_t event)
             view(MENU);
         } else if (mode == SITE_SEARCH) {
             browser->portal_pending = editor->length != 0;
-            view(SITE_HOME);
+            view(browser->portal_origin == PRESETS && browser->portal == WEB_SITE_WIKIPEDIA ? PRESETS : SITE_HOME);
         } else {
             strcpy(mode == SITE_URL ? browser->draft_site.url : browser->draft_site.name, editor->text);
             browser->site_pending = true;
@@ -845,8 +924,8 @@ static app_action_t edit(button_event_t event)
             char address[WEB_URL_LIMIT + 1];
             if (!web_site_search_url(browser->portal, editor->text, address)) {
                 strcpy(browser->notice, "Check the search text");
-            } else if (begin(address, browser->portal == WEB_SITE_DDG ? SEARCH_REQUEST : OPEN_PAGE)) {
-                web_recent_record(&browser->queries, editor->text, true);
+            } else if (begin(address, SEARCH_REQUEST)) {
+                remember(&browser->queries, editor->text, true);
             }
         } else if (mode == SITE_NAME) {
             if (!editor->length || strspn(editor->text, " ") == editor->length) {
@@ -875,33 +954,34 @@ static app_action_t edit(button_event_t event)
 
 static void scroll(bool down)
 {
-    const char *body = browser->current->document.body;
-    const char *current = body + browser->offset;
+    body_cursor_t cursor = {.doc = &browser->current->document, .offset = browser->offset};
     unsigned step = page_lines() - 1;
     if (down) {
-        const char *next = current;
-        const char *bottom = current;
-        for (unsigned i = 0; i < page_lines() && *bottom; ++i) {
-            bottom = next_body_line(bottom, NULL);
+        for (unsigned i = 0; i < step && body_line(&cursor, NULL, NULL); ++i) {}
+        size_t next = cursor.offset;
+        if (body_line(&cursor, NULL, NULL) && cursor.offset < cursor.doc->text_size) {
+            if (browser->scroll_count == SCROLL_HISTORY) {
+                memmove(browser->scroll_history, browser->scroll_history + 1,
+                        (SCROLL_HISTORY - 1) * sizeof(browser->scroll_history[0]));
+                --browser->scroll_count;
+            }
+            browser->scroll_history[browser->scroll_count++] = browser->offset;
+            browser->offset = next;
         }
-        if (!*bottom) {
-            return;
-        }
-        for (unsigned i = 0; i < step; ++i) {
-            const char *line_end = next_body_line(next, NULL);
-            if (!*line_end) {
+    } else if (browser->scroll_count) {
+        browser->offset = browser->scroll_history[--browser->scroll_count];
+    } else {
+        size_t previous[7] = {0};
+        unsigned read = 0;
+        cursor.offset = 0;
+        while (cursor.offset < browser->offset) {
+            size_t start = cursor.offset;
+            if (!body_line(&cursor, NULL, NULL)) {
                 break;
             }
-            next = line_end;
-        }
-        browser->offset = next - body;
-    } else {
-        const char *previous[7] = {0};
-        unsigned read = 0;
-        for (const char *start = body; start < current; start = next_body_line(start, NULL)) {
             previous[read++ % step] = start;
         }
-        browser->offset = read < step ? 0 : previous[(read - step) % step] - body;
+        browser->offset = read < step ? 0 : previous[(read - step) % step];
     }
 }
 
@@ -1004,6 +1084,56 @@ const app_t web_app = {.name = "Web", .open = open_browser, .close = close_brows
 #if CONFIG_TINYPC_NETWORK_TESTS
 #include <assert.h>
 
+void web_app_test_start_flow(void)
+{
+    assert(browser);
+    browser->test_flow = true;
+    browser->presets.count = 1;
+    strcpy(browser->presets.entries[0].name, "Wikipedia");
+    strcpy(browser->presets.entries[0].url, "https://www.wikipedia.org/");
+    input(NULL, BUTTON_EVENT_LEFT_TAP);
+    input(NULL, BUTTON_EVENT_LEFT_HOLD);
+    input(NULL, BUTTON_EVENT_LEFT_HOLD);
+    assert(browser->view == SITE_SEARCH && !running && text_editor_set(&browser->portal_input, "서울"));
+    input(NULL, BUTTON_EVENT_PRESS);
+    input(NULL, BUTTON_EVENT_LEFT_EXTENDED);
+    input(NULL, BUTTON_EVENT_RELEASE);
+}
+
+bool web_app_test_step_flow(void)
+{
+    if (!browser || !browser->test_flow || browser->view == LOADING) {
+        return false;
+    }
+    if (browser->view == RESULTS && !browser->notice[0]) {
+        assert(browser->search->results.count > 1);
+        input(NULL, BUTTON_EVENT_LEFT_TAP);
+        input(NULL, BUTTON_EVENT_RIGHT_TAP);
+        input(NULL, BUTTON_EVENT_LEFT_HOLD);
+        draw(NULL, true);
+        return false;
+    }
+    if (browser->view == PAGE) {
+        assert(browser->current->document.text_size && strstr(browser->current->document.title, "서울"));
+        input(NULL, BUTTON_EVENT_LEFT_TAP);
+        draw(NULL, false);
+        input(NULL, BUTTON_EVENT_BOTH_TAP);
+        assert(browser->view == RESULTS);
+        input(NULL, BUTTON_EVENT_BOTH_TAP);
+        assert(browser->view == SITE_SEARCH);
+        input(NULL, BUTTON_EVENT_BOTH_TAP);
+        assert(browser->view == PRESETS);
+        input(NULL, BUTTON_EVENT_BOTH_TAP);
+        assert(browser->view == MENU);
+        ESP_LOGI("web-test", "WIKIPEDIA_PRESET_SELECT_AND_BACK_PASS");
+    } else {
+        ESP_LOGW("web-test", "WIKIPEDIA_FLOW_FAILED view=%d %s", browser->view, browser->notice);
+        view(MENU);
+    }
+    browser->portal_pending = false;
+    return true;
+}
+
 static void submit_fixture_text(const char *text)
 {
     assert(text_editor_set(&browser->site_input, text));
@@ -1061,20 +1191,41 @@ void web_app_test_menu(void)
     input(NULL, BUTTON_EVENT_LEFT_HOLD);
     assert(browser->view == EDIT_PRESETS && browser->presets.count == 1 &&
            !strcmp(browser->presets.entries[0].name, "Example"));
-    browser->portal = WEB_SITE_WIKIPEDIA;
-    browser->portal_origin = PRESETS;
-    view(SITE_HOME);
-    assert(rows() == 2 && !strcmp(item(0), "Search Wikipedia"));
+    strcpy(browser->presets.entries[0].url, "https://www.wikipedia.org/");
+    view(PRESETS);
     input(NULL, BUTTON_EVENT_LEFT_HOLD);
-    assert(browser->view == SITE_SEARCH && text_editor_set(&browser->portal_input, "ESP32"));
+    assert(browser->view == SITE_SEARCH && !running && text_editor_set(&browser->portal_input, "ESP32"));
     input(NULL, BUTTON_EVENT_BOTH_TAP);
-    assert(browser->view == SITE_HOME && !strcmp(browser->portal_input.text, "ESP32"));
-    input(NULL, BUTTON_EVENT_BOTH_TAP);
-    assert(browser->view == PRESETS);
+    assert(browser->view == PRESETS && !strcmp(browser->portal_input.text, "ESP32"));
     const char sentence[] = "This first short line ends comfortably before wrapping.";
     const char *visible_end;
     const char *next = next_body_line(sentence, &visible_end);
     assert(next > sentence && next[-1] == ' ' && *next != ' ' && visible_end == next - 1);
+
+    fetch_job_t *fixture = calloc(1, sizeof(*fixture));
+    html_reader_t *reader = calloc(1, sizeof(*reader));
+    assert(fixture && reader);
+    html_reader_init(reader, &fixture->document);
+    static const char paragraph[] = "<p>서울 LCD scroll test crosses from RAM into LittleFS.</p>";
+    for (unsigned i = 0; i < 240; ++i) {
+        html_reader_read(reader, paragraph, sizeof(paragraph) - 1, false);
+    }
+    html_reader_finish(reader);
+    free(reader);
+    assert(fixture->document.cache_slot);
+    browser->current = fixture;
+    view(PAGE);
+    for (unsigned i = 0; i < 40 && browser->offset < WEB_BODY_RAM; ++i) {
+        scroll(true);
+    }
+    assert(browser->offset >= WEB_BODY_RAM);
+    size_t after = browser->offset;
+    draw(NULL, true);
+    scroll(false);
+    assert(browser->offset < after);
+    scroll(true);
+    assert(browser->offset == after);
+    ESP_LOGI("web-test", "PAGED_BODY_LCD_AND_REVERSE_PASS");
     ESP_LOGI("web-test", "SITE_SEARCH_ENTRY_AND_WORD_WRAP_PASS");
     ESP_ERROR_CHECK(web_presets_save(original));
     free(original);

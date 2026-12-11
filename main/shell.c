@@ -26,6 +26,7 @@
 #include "easymsg_app.h"
 #include "system_clock.h"
 #include "web_app.h"
+#include "web_document.h"
 #include "wifi_app.h"
 #include "wifi_service.h"
 #endif
@@ -45,6 +46,7 @@ typedef struct {
     view_t view;
     const app_t *active_app;
     unsigned home_choice;
+    unsigned game_choice;
     unsigned controls_page;
     setting_t setting;
     uint8_t brightness;
@@ -53,6 +55,7 @@ typedef struct {
     const char *notice;
     nvs_handle_t settings;
     bool storage_ready;
+    bool games_open;
 } shell_t;
 
 static const char *TAG = "shell";
@@ -443,19 +446,25 @@ static void open_system_info(void *context)
     shell->view = SYSTEM_INFO;
 }
 
-// Register another app by adding its descriptor here. The shell owns one active app.
+static const app_t games_menu = {.name = "Games"};
+
+// Register games here so they appear only inside Games.
+static const app_t *const games[] = {
+    &(const app_t){.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
+    &(const app_t){.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
+};
+
 static const app_t *const apps[] = {
     &(const app_t){.name = "Settings", .open = open_settings, .input = dispatch_builtin, .draw = render_builtin},
     &(const app_t){.name = "System info", .open = open_system_info, .input = dispatch_builtin, .draw = render_builtin},
-    &(const app_t){.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
-    &(const app_t){.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
+    &games_menu,
 #ifdef CONFIG_TINYPC_NETWORKING
     &wifi_app,
     &web_app,
     &easymsg_app,
 #endif
 };
-enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
+enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]), GAME_COUNT = sizeof(games) / sizeof(games[0]) };
 
 #ifdef CONFIG_TINYPC_NETWORKING
 static unsigned signal_bars(int8_t rssi)
@@ -520,18 +529,23 @@ static void render_home_status(bool force)
 
 static void render_home(const shell_t *shell, bool new_page, unsigned previous)
 {
+    unsigned choice = shell->games_open ? shell->game_choice : shell->home_choice;
+    unsigned count = shell->games_open ? GAME_COUNT : APP_COUNT;
+    const app_t *const *items = shell->games_open ? games : apps;
     if (new_page) {
         ui_clear();
-        ui_title("TinyPC");
+        ui_title(shell->games_open ? games_menu.name : "TinyPC");
     }
 #ifdef CONFIG_TINYPC_NETWORKING
-    render_home_status(new_page);
+    if (!shell->games_open) {
+        render_home_status(new_page);
+    }
 #endif
-    unsigned first = (shell->home_choice / MENU_ROWS) * MENU_ROWS;
+    unsigned first = (choice / MENU_ROWS) * MENU_ROWS;
     for (unsigned row = 0; row < MENU_ROWS; ++row) {
         unsigned index = first + row;
-        if (new_page || previous / MENU_ROWS != first / MENU_ROWS || index == previous || index == shell->home_choice) {
-            draw_menu_row(row, index < APP_COUNT ? apps[index]->name : NULL, index == shell->home_choice);
+        if (new_page || previous / MENU_ROWS != first / MENU_ROWS || index == previous || index == choice) {
+            draw_menu_row(row, index < count ? items[index]->name : NULL, index == choice);
         }
     }
 }
@@ -539,7 +553,8 @@ static void render_home(const shell_t *shell, bool new_page, unsigned previous)
 static void log_view(const shell_t *shell)
 {
     unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    const char *name = shell->active_app && shell->view == HOME ? shell->active_app->name : view_names[shell->view];
+    const char *name = shell->active_app && shell->view == HOME ? shell->active_app->name :
+                       shell->games_open ? games_menu.name : view_names[shell->view];
     ESP_LOGI(TAG, "VIEW %s heap=%u minimum=%u largest=%u", name,
              (unsigned)heap_caps_get_free_size(caps),
              (unsigned)heap_caps_get_minimum_free_size(caps),
@@ -550,18 +565,32 @@ static void route_input(shell_t *shell, button_event_t event)
 {
     const app_t *app = shell->active_app;
     if (!app) {
+        if (shell->games_open && event == BUTTON_EVENT_BOTH_TAP) {
+            shell->games_open = false;
+            render_home(shell, true, 0);
+            log_view(shell);
+            return;
+        }
+        unsigned *choice = shell->games_open ? &shell->game_choice : &shell->home_choice;
+        const app_t *const *items = shell->games_open ? games : apps;
         if (select_event(event)) {
-            shell->active_app = apps[shell->home_choice];
+            if (items[*choice] == &games_menu) {
+                shell->games_open = true;
+                render_home(shell, true, 0);
+                log_view(shell);
+                return;
+            }
+            shell->active_app = items[*choice];
             shell->notice = NULL;
             shell->active_app->open(shell);
             shell->active_app->draw(shell, true);
             log_view(shell);
         } else {
-            unsigned previous = shell->home_choice;
-            shell->home_choice = move_choice(shell->home_choice, event, APP_COUNT);
-            if (shell->home_choice != previous) {
+            unsigned previous = *choice;
+            *choice = move_choice(*choice, event, shell->games_open ? GAME_COUNT : APP_COUNT);
+            if (*choice != previous) {
                 render_home(shell, false, previous);
-                ESP_LOGI(TAG, "HOME_SELECTION %s", apps[shell->home_choice]->name);
+                ESP_LOGI(TAG, "%s_SELECTION %s", shell->games_open ? "GAMES" : "HOME", items[*choice]->name);
             }
         }
         return;
@@ -596,6 +625,11 @@ void app_main(void)
     }
     load_settings(&shell);
     esp_err_t files = storage_mount();
+#ifdef CONFIG_TINYPC_NETWORKING
+    if (files == ESP_OK) {
+        web_cache_cleanup();
+    }
+#endif
     if (files != ESP_OK) {
         ESP_LOGW(TAG, "FILES_UNAVAILABLE %s", esp_err_to_name(files));
     }
@@ -649,6 +683,22 @@ void app_main(void)
     ESP_LOGI(TAG, "APP_REGISTRY_PASS");
 #endif
     ESP_ERROR_CHECK(button_events_start());
+#ifdef CONFIG_TINYPC_PLATFORM_TESTS
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.games_open && !shell.active_app);
+    for (unsigned game = 0; game < GAME_COUNT; ++game) {
+        route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+        assert(shell.active_app == games[game]);
+        route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+        assert(shell.games_open && !shell.active_app);
+        route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    }
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    assert(!shell.games_open && !shell.active_app);
+    shell.home_choice = 0;
+    ESP_LOGI(TAG, "GAMES_MENU_NAVIGATION_PASS");
+#endif
 #ifdef CONFIG_TINYPC_NETWORKING
     esp_err_t wifi = wifi_service_start();
     if (wifi != ESP_OK) {
@@ -677,7 +727,7 @@ void app_main(void)
             timeout = remaining > 0 ? pdMS_TO_TICKS(remaining / 1000) + 1 : 0;
         }
 #ifdef CONFIG_TINYPC_NETWORKING
-        if (!screen_asleep && !shell.active_app && timeout > pdMS_TO_TICKS(1000)) {
+        if (!screen_asleep && !shell.active_app && !shell.games_open && timeout > pdMS_TO_TICKS(1000)) {
             timeout = pdMS_TO_TICKS(1000);
         }
 #endif
@@ -689,7 +739,7 @@ void app_main(void)
                 ESP_LOGI(TAG, "SCREEN_SLEEP source=idle timeout=%u", seconds);
             }
 #ifdef CONFIG_TINYPC_NETWORKING
-            else if (!screen_asleep && !shell.active_app) {
+            else if (!screen_asleep && !shell.active_app && !shell.games_open) {
                 render_home_status(false);
             }
 #endif
@@ -698,7 +748,7 @@ void app_main(void)
 #ifdef CONFIG_TINYPC_NETWORKING
         if (event == BUTTON_EVENT_NETWORK_UPDATE) {
             if (!screen_asleep) {
-                if (!shell.active_app) {
+                if (!shell.active_app && !shell.games_open) {
                     render_home_status(false);
                 } else if (shell.active_app == &wifi_app) {
                     wifi_app.draw(&shell, false);
@@ -708,15 +758,28 @@ void app_main(void)
         }
 #endif
         if (event == BUTTON_EVENT_APP_UPDATE) {
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+            if (!shell.active_app && !screen_asleep && web_app_test_take_flow()) {
+                shell.active_app = &web_app;
+                web_app.open(&shell);
+                web_app_test_start_flow();
+            }
+#endif
             if (shell.active_app && !screen_asleep) {
                 shell.active_app->draw(&shell, false);
             }
+#ifdef CONFIG_TINYPC_NETWORK_TESTS
+            if (shell.active_app == &web_app && !screen_asleep && web_app_test_step_flow()) {
+                route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+                web_app_test_finish_flow();
+            }
+#endif
             continue;
         }
         last_activity = esp_timer_get_time();
         if (event == BUTTON_EVENT_PRESS) {
             pressed = true;
-            power_at_press = !shell.active_app;
+            power_at_press = !shell.active_app && !shell.games_open;
             if (screen_asleep) {
                 uint8_t brightness = shell.view == SETTING_EDIT && shell.setting == BRIGHTNESS ? shell.preview : shell.brightness;
                 ESP_ERROR_CHECK(display_set_sleep(false, brightness));
@@ -727,7 +790,7 @@ void app_main(void)
                     shell.active_app->draw(&shell, false);
                 }
 #ifdef CONFIG_TINYPC_NETWORKING
-                if (!shell.active_app) {
+                if (!shell.active_app && !shell.games_open) {
                     render_home_status(false);
                 }
 #endif
@@ -760,7 +823,7 @@ void app_main(void)
         if (!(shell.active_app && shell.active_app->private_input)) {
             ESP_LOGI(TAG, "INPUT %s", event_names[event]);
         }
-        if (!shell.active_app && event == BUTTON_EVENT_BOTH_TAP) {
+        if (!shell.active_app && !shell.games_open && event == BUTTON_EVENT_BOTH_TAP) {
             ESP_ERROR_CHECK(display_set_sleep(true, 0));
             screen_asleep = true;
             ESP_LOGI(TAG, "SCREEN_SLEEP source=buttons");

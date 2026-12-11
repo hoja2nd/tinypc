@@ -13,6 +13,8 @@ static const char *TAG = "wifi-test";
 static const char *const prefix = "TinyPC-Test-";
 
 void web_test_run(bool local_fixtures);
+void web_test_compare_reading(void);
+void web_test_after_close(void);
 
 static bool read_line(char *buffer, size_t capacity)
 {
@@ -136,6 +138,22 @@ static void fixture(void *context)
                     break;
                 }
             }
+        } else if (strcmp(input, "reading") == 0) {
+            if (wait_status(WIFI_STATUS_CONNECTED, 35000)) {
+                web_test_compare_reading();
+                web_test_run(false);
+                if (web_app_test_queue_flow()) {
+                    for (unsigned i = 0; i < 400 && !web_app_test_flow_done(); ++i) {
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                    }
+                    if (web_app_test_flow_done()) {
+                        ESP_LOGI(TAG, "BROWSER_CLOSED wifi=%d", wifi_service_status());
+                        vTaskDelay(pdMS_TO_TICKS(2000));
+                        web_test_after_close();
+                    }
+                }
+            }
+            ESP_LOGI(TAG, "READING_SUITE_DONE");
         } else if (strcmp(input, "existing") == 0) {
             if (wait_status(WIFI_STATUS_CONNECTED, 20000)) {
                 ESP_LOGI(TAG, "EXISTING_WIFI_PASS");

@@ -8,9 +8,90 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "system_clock.h"
+#include "storage.h"
 #include "web_fetch.h"
+#include "wifi_service.h"
 
 static const char *TAG = "web-test";
+
+static const struct {
+    const char *name;
+    const char *url;
+    const char *body[4];
+    const char *chrome[4];
+} reading_cases[] = {
+    {"wiki", "https://en.wikipedia.org/wiki/ESP32",
+     {"low-cost", "Xtensa", "Wi-Fi", "Development boards"},
+     {"Jump to content", "Toggle the table of contents", "edit source", "Categories"}},
+    {"news", "https://www.theguardian.com/lifeandstyle/2019/jul/23/apollo-11-moon-landing-computers-notes-queries",
+     {"moon mission", "modern smartphone", "Apollo", "guidance"},
+     {"Skip to main content", "Sign in", "Most viewed", "Share"}},
+    {"docs", "https://docs.python.org/3/tutorial/introduction.html",
+     {"Informal Introduction", "Using Python as a Calculator", "Numbers", "Lists"},
+     {"Table of Contents", "Previous topic", "Next topic", "Quick search"}},
+    {"blog", "https://danluu.com/slow-device/",
+     {"How web bloat impacts", "slow devices", "CPU", "browser"},
+     {"Patreon", "Follow me", "Twitter", "RSS"}},
+};
+
+static size_t marker_bytes(const web_document_t *doc, const char *const markers[4], unsigned *hits)
+{
+    size_t bytes = 0;
+    bool found[4] = {0};
+    *hits = 0;
+    enum { STEP = 512 };
+    char block[STEP + 48];
+    for (size_t offset = 0; offset < doc->text_size; offset += STEP) {
+        if (!web_body_read(doc, offset, block, sizeof(block))) {
+            break;
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            const char *match = block;
+            size_t length = strlen(markers[i]);
+            while ((match = strstr(match, markers[i])) && match - block < STEP) {
+                found[i] = true;
+                bytes += length;
+                match += length;
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        *hits += found[i];
+    }
+    return bytes;
+}
+
+void web_test_compare_reading(void)
+{
+    web_document_t *doc = calloc(1, sizeof(*doc));
+    assert(doc);
+    struct tm now;
+    for (unsigned i = 0; i < 200 && !system_clock_local(&now); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    atomic_bool cancelled = ATOMIC_VAR_INIT(false);
+    const unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    for (unsigned i = 0; i < sizeof(reading_cases) / sizeof(reading_cases[0]); ++i) {
+        char error[64] = {0};
+        int64_t start = esp_timer_get_time();
+        bool ok = web_fetch(doc, reading_cases[i].url, &cancelled, error);
+        unsigned elapsed = (esp_timer_get_time() - start) / 1000;
+        unsigned content, chrome;
+        size_t junk = marker_bytes(doc, reading_cases[i].chrome, &chrome);
+        marker_bytes(doc, reading_cases[i].body, &content);
+        size_t total = 0, available = 0;
+        storage_space(&total, &available);
+        ESP_LOGI(TAG, "READING_BENCH %s ok=%d ms=%u body=%u clipped=%d content=%u/4 chrome=%u/4 junk=%u "
+                      "heap=%u min=%u largest=%u fs=%u wifi=%d %s",
+                 reading_cases[i].name, ok, elapsed, (unsigned)doc->text_size, doc->clipped, content,
+                 chrome, (unsigned)junk, (unsigned)heap_caps_get_free_size(caps),
+                 (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps),
+                 (unsigned)(total - available), wifi_service_status(), error);
+    }
+    web_document_reset(doc);
+    free(doc);
+    ESP_LOGI(TAG, "READING_BENCH_DONE");
+}
 
 void web_test_reading(void)
 {
@@ -18,20 +99,58 @@ void web_test_reading(void)
     html_reader_t *reader = calloc(1, sizeof(*reader));
     assert(doc && reader);
     html_reader_init(reader, doc);
-    const char start[] = "<body><header>Header</header><p>Outer</p><main><nav>Menu</nav>"
+    reader->wikipedia = true;
+    const char start[] = "<html class='vector-feature-toc-pinned'><body><header>Header</header><p>Outer</p><main><nav>Menu</nav>"
                          "<article><h1>본문</h1><p>내용";
     html_reader_read(reader, start, sizeof(start) - 1, false);
     for (unsigned i = 0; i < 600; ++i) {
         html_reader_read(reader, " twelve bytes", sizeof(" twelve bytes") - 1, false);
     }
-    const char end[] = "</p><p>마지막</p></article></main><footer>Footer</footer></body>";
+    const char end[] = "</p><div id='cookie-banner'><div>Cookie test noise</div></div>"
+                       "<h2>표</h2><table><tr><th>종류</th><td>기기</td></tr></table>"
+                       "<p>마지막 <a href='/article'>문서 링크</a></p><img src='image.png'>"
+                       "</article></main><footer>Footer</footer></body></html>";
     html_reader_read(reader, end, sizeof(end) - 1, false);
-    assert(strlen(doc->body) > 4096 && strstr(doc->body, "본문\n내용") && strstr(doc->body, "마지막"));
-    assert(!strstr(doc->body, "Outer") && !strstr(doc->body, "Menu") && !strstr(doc->body, "Footer"));
-    assert(!doc->clipped);
+    html_reader_finish(reader);
+    char tail[192];
+    assert(doc->text_size > WEB_BODY_RAM && doc->cache_slot && strstr(doc->body, "\x01" "본문\n내용"));
+    assert(web_body_read(doc, doc->text_size - sizeof(tail) + 1, tail, sizeof(tail)));
+    assert(strstr(tail, "\x01" "표\n종류 | 기기\n마지막 문서 링크"));
+    assert(!strstr(doc->body, "Outer") && !strstr(doc->body, "Menu") && !strstr(tail, "Cookie test noise"));
+    assert(!strstr(tail, "Footer") && doc->image_count == 1 && doc->link_count == 1 && !doc->clipped);
+    web_document_reset(doc);
+    html_reader_init(reader, doc);
+    const char generic[] = "<div><a href='/one'>Home</a> <a href='/two'>Products</a></div>"
+                           "<div><h2>Real title</h2><p>A short paragraph with an <a href='/ref'>internal link</a>.</p>"
+                           "<div role='complementary'><p>Unwanted sidebar paragraph</p></div></div>";
+    html_reader_read(reader, generic, sizeof(generic) - 1, false);
+    html_reader_finish(reader);
+    assert(strstr(doc->body, "Real title") && strstr(doc->body, "internal link") &&
+           !strstr(doc->body, "Home") && !strstr(doc->body, "sidebar") && doc->link_count == 1);
+    web_document_reset(doc);
+    html_reader_init(reader, doc);
+    html_reader_read(reader, "<body>Short plain block</body>", sizeof("<body>Short plain block</body>") - 1, false);
+    html_reader_finish(reader);
+    assert(!strcmp(doc->body, "Short plain block") && !doc->cache_slot);
     free(reader);
     free(doc);
     ESP_LOGI(TAG, "READING_BODY_AND_LONG_TEXT_PASS");
+}
+
+void web_test_after_close(void)
+{
+    web_document_t *doc = calloc(1, sizeof(*doc));
+    assert(doc);
+    char error[64] = {0};
+    atomic_bool cancelled = ATOMIC_VAR_INIT(false);
+    if (wifi_service_status() == WIFI_STATUS_CONNECTED &&
+        web_fetch(doc, "https://www.iana.org/help/example-domains", &cancelled, error)) {
+        ESP_LOGI(TAG, "WIFI_HTTPS_AFTER_BROWSER_CLOSE_PASS");
+    } else {
+        ESP_LOGW(TAG, "WIFI_HTTPS_AFTER_BROWSER_CLOSE_FAILED wifi=%d %s", wifi_service_status(), error);
+    }
+    web_document_reset(doc);
+    free(doc);
 }
 
 void web_test_display(void)
@@ -57,15 +176,18 @@ static bool html_fixture(web_document_t *doc)
 {
     static const char source[] = "<!doctype html><head><title>Tiny &amp; PC</title>"
         "<script>if (x < y) { test('invisible'); }</script></head><body>"
-        "<!-- skip this --><style>ignore</style><p>안녕 &#xD55C;글</p><a href='../next?a=1&amp;b=2'>Next</a>"
+        "<!-- skip this --><style>ignore</style><p>안녕 &#xD55C;글 <a href='../next?a=1&amp;b=2'>Next</a></p>"
         "<img src='sample.png'><img src='data:image/png;fake'></body>";
-    html_reader_t reader;
-    html_reader_init(&reader, doc);
+    html_reader_t *reader = calloc(1, sizeof(*reader));
+    assert(reader);
+    html_reader_init(reader, doc);
     for (size_t i = 0; i < sizeof(source) - 1; ++i) {
-        html_reader_read(&reader, source + i, 1, false);
+        html_reader_read(reader, source + i, 1, false);
     }
+    html_reader_finish(reader);
+    free(reader);
     char absolute[WEB_URL_LIMIT + 1];
-    return strcmp(doc->title, "Tiny & PC") == 0 && strcmp(doc->body, "안녕 한글\nNext") == 0 &&
+    return strcmp(doc->title, "Tiny & PC") == 0 && strcmp(doc->body, "안녕 한글 Next") == 0 &&
            doc->link_count == 1 && strcmp(doc->links[0].label, "Next") == 0 &&
            doc->image_count == 1 && strcmp(doc->images[0].href, "sample.png") == 0 &&
            web_resolve("https://example.com/path/inner/index.html", doc->links[0].href, absolute) &&
@@ -154,7 +276,7 @@ void web_test_run(bool local_fixtures)
     int64_t start = esp_timer_get_time();
     if (web_fetch(doc, "http://info.cern.ch/hypertext/WWW/TheProject.html", &cancelled, error) && doc->body[0]) {
         ESP_LOGI(TAG, "HTTP_DIRECT_PASS ms=%lld bytes=%u", (long long)((esp_timer_get_time() - start) / 1000),
-                 (unsigned)strlen(doc->body));
+                 (unsigned)doc->text_size);
     } else {
         ESP_LOGW(TAG, "HTTP_DIRECT_MISSING %s", error);
     }
@@ -168,7 +290,7 @@ void web_test_run(bool local_fixtures)
     ESP_LOGI(TAG, "HTTPS_VERIFIED_PASS ms=%lld heap=%u minimum=%u largest=%u body=%u links=%u",
              (long long)((esp_timer_get_time() - start) / 1000), (unsigned)heap_caps_get_free_size(caps),
              (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps),
-             (unsigned)strlen(doc->body), doc->link_count);
+             (unsigned)doc->text_size, doc->link_count);
     if (!rejects_certificate(doc, "https://www.iana.org./", "HTTPS certificate hostname mismatch", &cancelled, error)) {
         ESP_LOGE(TAG, "FAIL invalid certificate check %s", error);
     } else {
@@ -199,17 +321,21 @@ void web_test_run(bool local_fixtures)
     assert(web_search_site("https://www.wikipedia.org/") == WEB_SITE_WIKIPEDIA);
     assert(web_search_site("https://lite.duckduckgo.com/lite/") == WEB_SITE_DDG);
     assert(web_search_site("https://lite.duckduckgo.com/lite/?q=ESP32") == WEB_SITE_NONE);
+    web_search_results_t *results = calloc(1, sizeof(*results));
+    assert(results);
     if (web_site_search_url(WEB_SITE_WIKIPEDIA, "서울", search) &&
-        web_fetch(doc, search, &cancelled, error) && strstr(doc->title, "서울") && strstr(doc->body, "서울")) {
-        ESP_LOGI(TAG, "WIKIPEDIA_SITE_SEARCH_PASS text=%u heap=%u minimum=%u largest=%u",
-                 (unsigned)strlen(doc->body), (unsigned)heap_caps_get_free_size(caps),
+        web_search_fetch(results, search, &cancelled, error) && results->count > 1 &&
+        strstr(results->items[0].title, "서울") && web_fetch(doc, results->items[0].url, &cancelled, error) &&
+        strstr(doc->title, "서울") && strstr(doc->body, "서울")) {
+        ESP_LOGI(TAG, "WIKIPEDIA_SITE_SEARCH_PASS hits=%u text=%u heap=%u minimum=%u largest=%u",
+                 results->count, (unsigned)doc->text_size, (unsigned)heap_caps_get_free_size(caps),
                  (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
     } else {
         ESP_LOGW(TAG, "WIKIPEDIA_SITE_SEARCH_MISSING %s", error);
     }
-    free(doc->image.pixels);
+    web_document_reset(doc);
     free(doc);
-    web_search_results_t *results = calloc(1, sizeof(*results));
+    memset(results, 0, sizeof(*results));
     bool valid = results && search_fixture(results);
     if (!valid) {
         ESP_LOGE(TAG, "FAIL structured search fixture");

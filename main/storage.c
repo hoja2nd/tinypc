@@ -51,6 +51,20 @@ static esp_err_t file_path(char path[PATH_CAPACITY], const char *name)
     return esp_littlefs_mounted(STORAGE_PARTITION) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
+FILE *storage_open(const char *name, const char *mode)
+{
+    char path[PATH_CAPACITY];
+    return file_path(path, name) == ESP_OK ? fopen(path, mode) : NULL;
+}
+
+void storage_remove(const char *name)
+{
+    char path[PATH_CAPACITY];
+    if (file_path(path, name) == ESP_OK) {
+        unlink(path);
+    }
+}
+
 esp_err_t storage_file_size(const char *name, size_t *size)
 {
     char path[PATH_CAPACITY];
