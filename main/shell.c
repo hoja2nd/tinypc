@@ -458,10 +458,19 @@ static const app_t *const apps[] = {
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]) };
 
 #ifdef CONFIG_TINYPC_NETWORKING
+static unsigned signal_bars(int8_t rssi)
+{
+    if (rssi >= 0) {
+        return 0;
+    }
+    return 1 + (rssi >= -75) + (rssi >= -67) + (rssi >= -55);
+}
+
 static void render_home_status(bool force)
 {
-    enum { X = 104 };
+    enum { X = 104, SIGNAL_X = X + 36, RIGHT = BOARD_LCD_WIDTH - MARGIN };
     static char last[24];
+    static unsigned last_bars;
     static const char *const wifi[] = {"Wi-Fi off", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi OK"};
     static const char *const wifi_ko[] = {"Wi-Fi 끔", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi 연결"};
     struct tm local;
@@ -470,16 +479,41 @@ static void render_home_status(bool force)
         strftime(clock, sizeof(clock), "%H:%M", &local);
     }
     char status[sizeof(last)];
-    const char *const *labels = ui_language() == UI_KOREAN ? wifi_ko : wifi;
-    snprintf(status, sizeof(status), "%s  %s", labels[wifi_service_status()], clock);
-    if (!force && strcmp(status, last) == 0) {
+    bool korean = ui_language() == UI_KOREAN;
+    const char *const *labels = korean ? wifi_ko : wifi;
+    int8_t rssi;
+    wifi_status_t link = wifi_service_link_status(&rssi);
+    unsigned bars = signal_bars(rssi);
+    snprintf(status, sizeof(status), "%s  %s", labels[link], clock);
+    bool redraw = force || strcmp(status, last) != 0;
+    if (!redraw && last_bars == bars) {
         return;
     }
     strcpy(last, status);
-    const char *cursor = status;
-    ESP_ERROR_CHECK(display_utf8_line(X, 4, BOARD_LCD_WIDTH - X - MARGIN, &cursor, UI_ACCENT, UI_BG));
+    last_bars = bars;
+    if (link == WIFI_STATUS_CONNECTED) {
+        if (redraw) {
+            const int clock_x = X + (korean ? 80 : 60);
+            const char *name = "Wi-Fi";
+            const char *time = clock;
+            ESP_ERROR_CHECK(display_utf8_line(X, 4, clock_x - X, &name, UI_ACCENT, UI_BG));
+            ESP_ERROR_CHECK(display_utf8_line(clock_x, 4, RIGHT - clock_x, &time, UI_ACCENT, UI_BG));
+        }
+        for (unsigned bar = 0; bar < 4; ++bar) {
+            int height = 3 + 3 * bar;
+            ESP_ERROR_CHECK(display_fill(SIGNAL_X + 4 * bar, 18 - height, 3, height,
+                                         bar < bars ? UI_ACCENT : UI_PANEL));
+        }
+    } else {
+        const char *cursor = status;
+        ESP_ERROR_CHECK(display_utf8_line(X, 4, RIGHT - X, &cursor, UI_ACCENT, UI_BG));
+    }
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
-    ESP_LOGI(TAG, "HOME_STATUS %s", status);
+    if (link == WIFI_STATUS_CONNECTED) {
+        ESP_LOGI(TAG, "HOME_STATUS %s bars=%u rssi=%d", status, bars, rssi);
+    } else {
+        ESP_LOGI(TAG, "HOME_STATUS %s", status);
+    }
 #endif
 }
 #endif

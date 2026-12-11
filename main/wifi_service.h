@@ -48,6 +48,7 @@ typedef struct {
 esp_err_t wifi_service_start(void);
 void wifi_service_snapshot(wifi_snapshot_t *snapshot);
 wifi_status_t wifi_service_status(void);
+wifi_status_t wifi_service_link_status(int8_t *rssi);
 bool wifi_service_local_ipv4(wifi_ipv4_t *ipv4);
 const char *wifi_service_status_label(wifi_status_t status);
 const char *wifi_service_security_label(uint8_t security);

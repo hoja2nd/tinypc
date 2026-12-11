@@ -15,7 +15,10 @@
 #include "nvs.h"
 #include "system_clock.h"
 
-enum { COMMAND_QUEUE_LENGTH = 10, CONFIG_VERSION = 1, CONNECT_TIMEOUT_MS = 15000, SCAN_TIMEOUT_MS = 10000 };
+enum {
+    COMMAND_QUEUE_LENGTH = 10, CONFIG_VERSION = 1, CONNECT_TIMEOUT_MS = 15000, SCAN_TIMEOUT_MS = 10000,
+    RSSI_SAMPLE_MS = 2000,
+};
 
 typedef struct {
     wifi_network_t network;
@@ -184,8 +187,16 @@ void wifi_service_snapshot(wifi_snapshot_t *snapshot)
 
 wifi_status_t wifi_service_status(void)
 {
+    return wifi_service_link_status(NULL);
+}
+
+wifi_status_t wifi_service_link_status(int8_t *rssi)
+{
     portENTER_CRITICAL(&snapshot_lock);
     wifi_status_t status = published.status;
+    if (rssi) {
+        *rssi = status == WIFI_STATUS_CONNECTED ? published.connected.rssi : 0;
+    }
     portEXIT_CRITICAL(&snapshot_lock);
     return status;
 }
@@ -461,6 +472,16 @@ static void disconnected(uint16_t reason)
     ESP_LOGI(TAG, "DISCONNECTED reason=%u", reason);
 }
 
+static bool sample_signal(void)
+{
+    int rssi;
+    if (esp_wifi_sta_get_rssi(&rssi) != ESP_OK || rssi < INT8_MIN || rssi >= 0 || rssi == current.connected.rssi) {
+        return false;
+    }
+    current.connected.rssi = (int8_t)rssi;
+    return true;
+}
+
 static void connected(void)
 {
     if (!connecting && current.status != WIFI_STATUS_CONNECTED) {
@@ -475,10 +496,8 @@ static void connected(void)
     current.status = WIFI_STATUS_CONNECTED;
     current.notice = NULL;
     current.connected = target.network;
-    wifi_ap_record_t info;
-    if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
-        current.connected.rssi = info.rssi;
-    }
+    current.connected.rssi = 0;
+    sample_signal();
     connecting = false;
     automatic = true;
     retries = 0;
@@ -641,10 +660,13 @@ static void run_service(void *context)
         begin_connection(&saved.entries[0], true);
     }
     publish();
+    int64_t sample_at = 0;
     for (;;) {
         bool timed = connecting || switching || retry_at || current.scanning;
+        TickType_t wait = timed ? pdMS_TO_TICKS(100) :
+                          current.status == WIFI_STATUS_CONNECTED ? pdMS_TO_TICKS(RSSI_SAMPLE_MS) : portMAX_DELAY;
         command_t command;
-        if (xQueueReceive(commands, &command, timed ? pdMS_TO_TICKS(100) : portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(commands, &command, wait) == pdTRUE) {
             handle_command(&command);
             erase_secret(&command, sizeof(command));
             publish();
@@ -672,6 +694,14 @@ static void run_service(void *context)
             retry_at = 0;
             launch_target();
             publish();
+        }
+        if (current.status != WIFI_STATUS_CONNECTED) {
+            sample_at = 0;
+        } else if (now >= sample_at) {
+            sample_at = now + RSSI_SAMPLE_MS * 1000LL;
+            if (sample_signal()) {
+                publish();
+            }
         }
     }
 }
