@@ -477,51 +477,50 @@ static unsigned signal_bars(int8_t rssi)
 
 static void render_home_status(bool force)
 {
-    enum { X = 104, SIGNAL_X = X + 36, RIGHT = BOARD_LCD_WIDTH - MARGIN };
-    static char last[24];
+    enum { Y = 4, WIFI_X = 86, STATUS_X = 148, CLOCK_X = BOARD_LCD_WIDTH - MARGIN - 60 };
+    static char last_clock[6];
+    static wifi_status_t last_link;
     static unsigned last_bars;
-    static const char *const wifi[] = {"Wi-Fi off", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi OK"};
-    static const char *const wifi_ko[] = {"Wi-Fi 끔", "Wi-Fi --", "Wi-Fi ...", "Wi-Fi 연결"};
+    static const char *const labels[] = {"off", "--", "..."};
     struct tm local;
     char clock[6] = "--:--";
     if (system_clock_local(&local)) {
         strftime(clock, sizeof(clock), "%H:%M", &local);
     }
-    char status[sizeof(last)];
-    bool korean = ui_language() == UI_KOREAN;
-    const char *const *labels = korean ? wifi_ko : wifi;
     int8_t rssi;
     wifi_status_t link = wifi_service_link_status(&rssi);
     unsigned bars = signal_bars(rssi);
-    snprintf(status, sizeof(status), "%s  %s", labels[link], clock);
-    bool redraw = force || strcmp(status, last) != 0;
-    if (!redraw && last_bars == bars) {
-        return;
+    bool link_changed = force || link != last_link;
+    bool signal_changed = link_changed || bars != last_bars;
+    bool clock_changed = force || strcmp(clock, last_clock) != 0;
+    if (force) {
+        ESP_ERROR_CHECK(display_text_scaled(WIFI_X, Y, "Wi-Fi", 2, UI_ACCENT, UI_BG));
     }
-    strcpy(last, status);
-    last_bars = bars;
-    if (link == WIFI_STATUS_CONNECTED) {
-        if (redraw) {
-            const int clock_x = X + (korean ? 80 : 60);
-            const char *name = "Wi-Fi";
-            const char *time = clock;
-            ESP_ERROR_CHECK(display_utf8_line(X, 4, clock_x - X, &name, UI_ACCENT, UI_BG));
-            ESP_ERROR_CHECK(display_utf8_line(clock_x, 4, RIGHT - clock_x, &time, UI_ACCENT, UI_BG));
+    if (signal_changed) {
+        if (link == WIFI_STATUS_CONNECTED) {
+            if (link_changed) {
+                ESP_ERROR_CHECK(display_fill(STATUS_X, Y, CLOCK_X - STATUS_X, 16, UI_BG));
+            }
+            for (unsigned bar = 0; bar < 4; ++bar) {
+                int height = 4 + 4 * bar;
+                ESP_ERROR_CHECK(display_fill(STATUS_X + 5 * bar, Y + 16 - height, 4, height,
+                                             bar < bars ? UI_ACCENT : UI_PANEL));
+            }
+        } else {
+            const char *label = link == WIFI_STATUS_OFF && ui_language() == UI_KOREAN ? "끔" : labels[link];
+            ui_line(STATUS_X, Y, CLOCK_X - STATUS_X, label, UI_ACCENT, UI_BG);
         }
-        for (unsigned bar = 0; bar < 4; ++bar) {
-            int height = 3 + 3 * bar;
-            ESP_ERROR_CHECK(display_fill(SIGNAL_X + 4 * bar, 18 - height, 3, height,
-                                         bar < bars ? UI_ACCENT : UI_PANEL));
-        }
-    } else {
-        const char *cursor = status;
-        ESP_ERROR_CHECK(display_utf8_line(X, 4, RIGHT - X, &cursor, UI_ACCENT, UI_BG));
+        last_link = link;
+        last_bars = bars;
+    }
+    if (clock_changed) {
+        ESP_ERROR_CHECK(display_text_scaled(CLOCK_X, Y, clock, 2, UI_ACCENT, UI_BG));
+        memcpy(last_clock, clock, sizeof(last_clock));
     }
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
-    if (link == WIFI_STATUS_CONNECTED) {
-        ESP_LOGI(TAG, "HOME_STATUS %s bars=%u rssi=%d", status, bars, rssi);
-    } else {
-        ESP_LOGI(TAG, "HOME_STATUS %s", status);
+    if (signal_changed || clock_changed) {
+        const char *state = link == WIFI_STATUS_CONNECTED ? "OK" : labels[link];
+        ESP_LOGI(TAG, "HOME_STATUS Wi-Fi %s  %s bars=%u rssi=%d", state, clock, bars, rssi);
     }
 #endif
 }

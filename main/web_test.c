@@ -137,15 +137,19 @@ void web_test_reading(void)
                                     "<div class='vector-dropdown-content'><ul><li><a href='https://de.wikipedia.org/wiki/Seoul'>"
                                     "Deutsch</a></li></ul><a href='/language-edit'>언어 링크 편집</a></div></div>"
                                     "<ul><li class='interlanguage-link'><a href='/wiki/S%C3%A9oul'>Français</a></li></ul>"
-                                    "<table class='infobox'><tr><th>국가</th><td>대한민국</td></tr></table>"
-                                    "<p>서울특별시는 <a href='/wiki/한강'>한강</a>이 흐르는 도시다.</p></main>";
+                                    "<table class='infobox'><tr><th><div><a href='/wiki/국가'>국가</a></div></th>"
+                                    "<td><img src='flag.png'><table><tr><td>가려진 국가 정보</td></tr></table></td></tr>"
+                                    "<tr><td>Country:<td>Hidden country</tr>"
+                                    "<tr><th>지역</th><td>수도권</td></tr></table>"
+                                    "<p>대한민국의 서울특별시는 <a href='/wiki/한강'>한강</a>이 흐르는 도시다.</p>"
+                                    "<table><tr><th>국가</th><td>대한민국</td></tr></table></main>";
     for (size_t offset = 0; offset < sizeof(wiki_page) - 1; ++offset) {
         html_reader_read(reader, wiki_page + offset, 1, false);
     }
     html_reader_finish(reader);
-    assert(!strcmp(doc->body, "\x01" "서울특별시\n국가 | 대한민국\n서울특별시는 한강이 흐르는 도시다."));
-    assert(doc->link_count == 1 && !strcmp(doc->links[0].href, "/wiki/한강"));
-    ESP_LOGI(TAG, "WIKIPEDIA_LANGUAGE_MENU_FIXTURE_PASS");
+    assert(!strcmp(doc->body, "\x01" "서울특별시\n지역 | 수도권\n대한민국의 서울특별시는 한강이 흐르는 도시다.\n국가 | 대한민국"));
+    assert(doc->link_count == 1 && !strcmp(doc->links[0].href, "/wiki/한강") && !doc->image_count);
+    ESP_LOGI(TAG, "WIKIPEDIA_LANGUAGE_MENU_AND_COUNTRY_FIXTURE_PASS");
     web_document_reset(doc);
     html_reader_init(reader, doc);
     static const char generic[] = "<div><a href='/one'>Home</a> <a href='/two'>Products</a></div>"
@@ -360,6 +364,8 @@ void web_test_run(bool local_fixtures)
                  (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
         ESP_LOGI(TAG, "WIKIPEDIA_SEOUL_LANGUAGE_MENU_%s",
                  doc->link_count && wiki_language_sample_hidden(doc) ? "PASS" : "FAIL");
+        ESP_LOGI(TAG, "WIKIPEDIA_SEOUL_COUNTRY_FIELD_%s",
+                 strstr(doc->body, "\n국가 |") == NULL ? "PASS" : "FAIL");
     } else {
         ESP_LOGW(TAG, "WIKIPEDIA_SITE_SEARCH_MISSING %s", error);
     }

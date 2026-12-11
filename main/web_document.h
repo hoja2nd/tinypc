@@ -55,6 +55,7 @@ typedef struct {
     unsigned block_images;
     unsigned block_markup;
     unsigned wiki_search_depth;
+    unsigned infobox_depth;
     int link;
     FILE *cache;
     char tag[WEB_URL_LIMIT * 3 + 160];
@@ -82,6 +83,8 @@ typedef struct {
     bool continuation;
     bool section_skip;
     bool row_has_cell;
+    bool infobox_label;
+    bool skip_country_row;
     bool cache_error;
     unsigned chrome_depth;
     unsigned primary_depth;

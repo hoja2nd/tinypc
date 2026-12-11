@@ -70,7 +70,8 @@ static void flush_block(html_reader_t *reader, bool end);
 
 static bool body_visible(const html_reader_t *reader)
 {
-    return !reader->head && !reader->suppress[0] && !reader->chrome_depth && !reader->section_skip &&
+    return !reader->head && !reader->suppress[0] && !reader->chrome_depth &&
+           !reader->section_skip && !reader->skip_country_row &&
            (!reader->primary[0] || reader->primary_depth);
 }
 
@@ -129,7 +130,7 @@ static void space(html_reader_t *reader, char byte)
         }
         return;
     }
-    if (byte == '\n' && !reader->title) {
+    if (byte == '\n' && !reader->title && !reader->infobox_label) {
         if (body_visible(reader)) {
             flush_block(reader, true);
         }
@@ -582,11 +583,67 @@ static bool wiki_end_section(const char *attrs)
     return false;
 }
 
+static bool country_label(const char *text, size_t size)
+{
+    while (size && (text[size - 1] == ' ' || text[size - 1] == ':')) {
+        --size;
+    }
+    return (size == sizeof("국가") - 1 && !memcmp(text, "국가", size)) ||
+           (size == sizeof("Country") - 1 && !strncasecmp(text, "Country", size));
+}
+
+static bool wiki_infobox_tag(html_reader_t *reader, const char *tag, const char *attrs,
+                            bool closing, bool row, bool cell)
+{
+    if (!reader->wikipedia || (!reader->skip_country_row && !body_visible(reader))) {
+        return false;
+    }
+    if (!strcmp(tag, "table")) {
+        if (reader->infobox_depth) {
+            reader->infobox_depth += closing ? -1 : 1;
+        } else if (!closing) {
+            size_t length;
+            const char *class = attribute(attrs, "class", &length);
+            if (class_contains(class, length, "infobox")) {
+                reader->infobox_depth = 1;
+            }
+        }
+    }
+    if (reader->skip_country_row) {
+        if (reader->infobox_depth && !(row && reader->infobox_depth == 1)) {
+            return true;
+        }
+        reader->skip_country_row = false;
+        reader->row_has_cell = false;
+        reader->word_block = false;
+    }
+    if (row || !reader->infobox_depth) {
+        reader->infobox_label = false;
+    }
+    if (!cell || reader->infobox_depth != 1) {
+        return false;
+    }
+    if (reader->infobox_label && country_label(reader->block, reader->block_size)) {
+        reader->document->link_count = reader->block_links;
+        reader->document->image_count = reader->block_images;
+        reader->block_size = reader->block_links_text = reader->block_markup = 0;
+        reader->link = -1;
+        reader->in_link = false;
+        reader->infobox_label = false;
+        reader->skip_country_row = true;
+        return true;
+    }
+    reader->infobox_label = !closing && !reader->row_has_cell;
+    return false;
+}
+
 static void enter_primary(html_reader_t *reader, const char *tag)
 {
     strcpy(reader->primary, tag);
     reader->primary_depth = 1;
     reader->section_skip = false;
+    reader->infobox_depth = 0;
+    reader->infobox_label = reader->skip_country_row = false;
     html_reader_abort(reader);
     release_cache(reader->document);
     reader->cache_error = false;
@@ -692,7 +749,7 @@ static void tag_end(html_reader_t *reader)
                 reader->block_size = 0;
             }
         }
-        if (!body_visible(reader)) {
+        if (wiki_infobox_tag(reader, tag, attrs, closing, row, cell) || !body_visible(reader)) {
             return;
         }
         if (boundary) {
