@@ -63,7 +63,11 @@ esp_err_t display_init(void)
     const esp_lcd_panel_io_spi_config_t io_config = {
         .cs_gpio_num = BOARD_LCD_CS,
         .dc_gpio_num = BOARD_LCD_DC,
+#ifdef CONFIG_TINYPC_DOOM
+        .pclk_hz = 40000000,
+#else
         .pclk_hz = 20000000,
+#endif
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
         .trans_queue_depth = 1,

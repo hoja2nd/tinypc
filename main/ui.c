@@ -19,6 +19,15 @@ void ui_set_language(ui_language_t next)
 const char *ui_tr(const char *text)
 {
     static const struct { const char *english, *korean; } names[] = {
+#ifdef CONFIG_TINYPC_DOOM
+        {"Tap left/right  Turn", "좌우 짧게  회전"}, {"Hold left  Walk", "왼쪽 길게  전진"},
+        {"Hold right  Fire", "오른쪽 길게  사격"}, {"Tap both  Pause", "양쪽 짧게  일시정지"},
+        {"Hold both  Next weapon", "양쪽 길게  무기 변경"}, {"Face doors to open", "문 앞에서 자동 열기"},
+        {"Face switches to use", "스위치 앞에서 작동"}, {"Face exits straight on", "출구는 정면으로 접근"},
+        {"Hold after death  Retry", "사망 후 길게  재시작"}, {"Resume", "계속하기"}, {"Exit", "나가기"},
+        {"Episode complete", "에피소드 완료"}, {"Game data unavailable", "게임 데이터 확인 필요"},
+        {"Game stopped", "게임 실행 중단"}, {"Paused", "일시정지"},
+#endif
         {"Settings", "설정"}, {"System info", "시스템 정보"}, {"Brightness", "밝기"},
         {"Screen timeout", "화면 꺼짐"}, {"Controls", "조작법"}, {"Language", "언어"},
         {"Saved", "저장됨"}, {"Could not save", "저장 실패"}, {"Off", "끔"},

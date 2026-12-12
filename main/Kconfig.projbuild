@@ -24,4 +24,14 @@ menu "TinyPC"
         depends on TINYPC_NETWORKING
         default "time.cloudflare.com"
 
+    config TINYPC_DOOM
+        bool "Link the GPLv2 DOOM core (requires tools/prepare_doom.py)"
+        depends on TINYPC_NETWORKING && ESPTOOLPY_FLASHSIZE_16MB
+        default n
+
+    config TINYPC_DOOM_TEST
+        bool "Run DOOM hardware checks on boot"
+        depends on TINYPC_DOOM && COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
+        default n
+
 endmenu

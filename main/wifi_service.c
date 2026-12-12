@@ -33,7 +33,7 @@ typedef struct {
 } saved_networks_t;
 
 typedef enum {
-    ENABLE, DISABLE, SUSPEND, SCAN, CONNECT, CONNECT_SAVED, FORGET, RETRY,
+    ENABLE, DISABLE, SUSPEND, GAME_SUSPEND, GAME_RESUME, SCAN, CONNECT, CONNECT_SAVED, FORGET, RETRY,
     SCAN_COMPLETE, DRIVER_DISCONNECT, DRIVER_GOT_IP,
 } command_type_t;
 
@@ -286,7 +286,7 @@ static void driver_event(void *context, esp_event_base_t base, int32_t id, void 
     }
 }
 
-static void stop_radio(void)
+static void stop_radio(bool keep_station)
 {
     system_clock_network(false);
     current.status = WIFI_STATUS_OFF;
@@ -302,7 +302,7 @@ static void stop_radio(void)
         esp_wifi_deinit();
         driver_initialized = false;
     }
-    if (station) {
+    if (station && !keep_station) {
         esp_netif_destroy_default_wifi(station);
         station = NULL;
     }
@@ -340,7 +340,7 @@ static bool start_radio(void)
     esp_log_level_set("wifi", ESP_LOG_WARN);
     esp_err_t err = prepare_events();
     if (err == ESP_OK) {
-        station = esp_netif_create_default_wifi_sta();
+        if (!station) station = esp_netif_create_default_wifi_sta();
         wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
         config.nvs_enable = 0;
         err = station ? esp_wifi_init(&config) : ESP_ERR_NO_MEM;
@@ -356,7 +356,7 @@ static bool start_radio(void)
         err = esp_wifi_start();
     }
     if (err != ESP_OK) {
-        stop_radio();
+        stop_radio(false);
         current.notice = "Wi-Fi start failed";
         ESP_LOGW(TAG, "START_FAILED error=%s", esp_err_to_name(err));
         return false;
@@ -587,6 +587,7 @@ static void forget_network(const wifi_network_t *network)
 
 static void handle_command(const command_t *command)
 {
+    static bool restore_radio;
     const wifi_network_t *network = &command->credentials.network;
     switch (command->type) {
     case ENABLE:
@@ -602,14 +603,24 @@ static void handle_command(const command_t *command)
         }
         break;
     case DISABLE:
-        stop_radio();
+        stop_radio(false);
         saved.enabled = 0;
         current.notice = store_profiles() ? NULL : "Wi-Fi preference not saved";
         ESP_LOGI(TAG, "RADIO_OFF heap=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         break;
     case SUSPEND:
-        stop_radio();
+        stop_radio(false);
         xSemaphoreGive(sleep_ready);
+        break;
+    case GAME_SUSPEND:
+        restore_radio = driver_initialized;
+        stop_radio(true);
+        break;
+    case GAME_RESUME:
+        if (restore_radio && start_radio() && saved.count) {
+            begin_connection(&saved.entries[0], true);
+        }
+        restore_radio = false;
         break;
     case SCAN:
         if (!driver_initialized || current.scanning || connecting || switching) {
@@ -674,8 +685,10 @@ static void run_service(void *context)
         command_t command;
         if (xQueueReceive(commands, &command, wait) == pdTRUE) {
             handle_command(&command);
+            bool suspended = command.type == GAME_SUSPEND;
             erase_secret(&command, sizeof(command));
             publish();
+            if (suspended) xSemaphoreGive(sleep_ready);
         }
         int64_t now = esp_timer_get_time();
         if ((connecting || switching) && now >= connect_deadline) {
@@ -768,3 +781,17 @@ void wifi_service_prepare_sleep(void)
         }
     }
 }
+
+#ifdef CONFIG_TINYPC_DOOM
+bool wifi_service_game_suspend(void)
+{
+    if (send(GAME_SUSPEND, NULL, NULL) != ESP_OK) return false;
+    xSemaphoreTake(sleep_ready, portMAX_DELAY);
+    return true;
+}
+
+void wifi_service_game_resume(void)
+{
+    while (send(GAME_RESUME, NULL, NULL) == ESP_ERR_TIMEOUT) vTaskDelay(1);
+}
+#endif

@@ -59,3 +59,7 @@ esp_err_t wifi_service_connect_saved(const wifi_network_t *network);
 esp_err_t wifi_service_forget(const wifi_network_t *network);
 esp_err_t wifi_service_retry(void);
 void wifi_service_prepare_sleep(void);
+#ifdef CONFIG_TINYPC_DOOM
+bool wifi_service_game_suspend(void);
+void wifi_service_game_resume(void);
+#endif

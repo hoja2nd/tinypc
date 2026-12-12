@@ -22,6 +22,9 @@
 #include "quickdraw.h"
 #include "storage.h"
 #include "ui.h"
+#ifdef CONFIG_TINYPC_DOOM
+#include "doom/doom_app.h"
+#endif
 #ifdef CONFIG_TINYPC_NETWORKING
 #include "easymsg_app.h"
 #include "system_clock.h"
@@ -243,6 +246,10 @@ static void draw_setting_edit(const shell_t *shell)
 }
 
 static const char *const controls[][6] = {
+#ifdef CONFIG_TINYPC_DOOM
+    {"DOOM", "Tap left/right  Turn", "Hold left  Walk", "Hold right  Fire", "Tap both  Pause", "Hold both  Next weapon"},
+    {"DOOM", "Face doors to open", "Face switches to use", "Face exits straight on", "Hold after death  Retry", NULL},
+#endif
     {"Navigation", "Tap left  Down / next", "Tap right  Up / previous", "Hold either  Open / select", "Tap both  Back", NULL},
     {"Home and power", "Tap both  Screen off", "Any button  Screen on", "Hold both 1.4 s  Power off", "Release both for deep sleep", "Right button  Wake"},
     {"Text input", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Back; keeps draft", "Hold both  Input modes"},
@@ -450,6 +457,9 @@ static const app_t games_menu = {.name = "Games"};
 
 // Register games here so they appear only inside Games.
 static const app_t *const games[] = {
+#ifdef CONFIG_TINYPC_DOOM
+    &doom_app,
+#endif
     &(const app_t){.name = "Quickdraw", .open = quickdraw_open, .close = quickdraw_close, .input = quickdraw_input, .draw = quickdraw_draw},
     &(const app_t){.name = "Chess", .open = chess_app_open, .close = chess_app_close, .input = chess_app_input, .draw = chess_app_draw},
 };
@@ -711,6 +721,28 @@ void app_main(void)
     log_view(&shell);
 
     bool screen_asleep = false;
+#ifdef CONFIG_TINYPC_DOOM_TEST
+    doom_hardware_test();
+    render_home(&shell, true, shell.home_choice);
+    // Exercise the normal app dispatcher after the final radio restart.
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.active_app == &doom_app);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    assert(shell.games_open && !shell.active_app);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_TAP);
+    route_input(&shell, BUTTON_EVENT_LEFT_HOLD);
+    assert(shell.active_app == &web_app);
+    route_input(&shell, BUTTON_EVENT_BOTH_TAP);
+    assert(!shell.active_app);
+    ESP_LOGI("doom", "TEST_END");
+#endif
     bool pressed = false;
     bool wake_press = false;
     bool power_at_press = false;
@@ -721,6 +753,14 @@ void app_main(void)
         bool idle_timer = seconds != 0 && !screen_asleep && !pressed;
         int64_t idle_limit = seconds * 1000000LL;
         TickType_t timeout = portMAX_DELAY;
+#ifdef CONFIG_TINYPC_DOOM
+        bool playing = shell.active_app == &doom_app && doom_playing();
+        if (playing) {
+            last_activity = esp_timer_get_time();
+            idle_timer = false;
+            timeout = 1;
+        }
+#endif
         if (idle_timer) {
             int64_t remaining = idle_limit - (esp_timer_get_time() - last_activity);
             timeout = remaining > 0 ? pdMS_TO_TICKS(remaining / 1000) + 1 : 0;
@@ -732,6 +772,9 @@ void app_main(void)
 #endif
         button_event_t event = button_events_wait(timeout);
         if (event == BUTTON_EVENT_NONE) {
+#ifdef CONFIG_TINYPC_DOOM
+            if (playing) doom_frame();
+#endif
             if (idle_timer && esp_timer_get_time() - last_activity >= idle_limit) {
                 ESP_ERROR_CHECK(display_set_sleep(true, 0));
                 screen_asleep = true;

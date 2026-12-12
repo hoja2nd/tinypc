@@ -1,4 +1,5 @@
 #include "button_events.h"
+#include <stdatomic.h>
 
 #include "buttons.h"
 #include "esp_log.h"
@@ -10,6 +11,12 @@
 enum { QUEUE_LENGTH = 32 };
 
 static QueueHandle_t events;
+static atomic_bool fast_hold;
+
+void button_events_fast_hold(bool enabled)
+{
+    atomic_store(&fast_hold, enabled);
+}
 static StaticQueue_t queue;
 static uint8_t queue_storage[QUEUE_LENGTH * sizeof(button_event_t)];
 
@@ -33,6 +40,9 @@ static void poll_buttons(void *context)
         uint8_t pressed = buttons_sample() ^ BUTTON_BOTH;
         uint8_t previous = gesture.keys;
         button_event_t event = button_gesture_update(&gesture, pressed, esp_timer_get_time());
+        if (gesture.keys && previous != gesture.keys) {
+            gesture.fast_hold = atomic_load(&fast_hold);
+        }
         if (previous == 0 && gesture.keys != 0) {
             send_event(BUTTON_EVENT_PRESS);
         }

@@ -2,6 +2,8 @@
 
 ESP32 T-Display 호환 보드에서 구동하는 2버튼 초소형 컴퓨터 프로젝트. 작업 순서는 [AGENTS.md](AGENTS.md), 기능 범위와 제안은 [SPEC.md](SPEC.md)에 있다.
 
+현재 COM4 기판은 [DOOM Shareware Episode 1](#doom-shareware-episode-1) 프로필을 사용한다. 아래 단계별 기록의 기본 펌웨어와 저장 용량은 해당 시험 시점 기준이다. DOOM 설치 후 LittleFS는 5.875 MiB다.
+
 ## 0단계 하드웨어 진단
 
 | 항목 | 결과 |
@@ -259,6 +261,75 @@ JPEG·PNG 주소를 직접 열거나 `Page links`에서 `Image` 항목을 선택
 - 발견 직후 기기 정보 화면에서 내부 8비트 RAM은 여유 166,388바이트, 부팅 이후 최저 여유 51,688바이트, 최대 연속 블록 110,592바이트였다. 최저값에는 같은 부팅에서 실행한 브라우저 회귀 시험이 포함된다. LittleFS 사용량은 12,288 / 9,437,184바이트였다.
 - 일반 16 MiB 펌웨어는 1,538,864바이트다. 실제 `app2`에 올린 뒤 홈의 현재·최저 여유 RAM은 각각 247,848바이트, 최대 연속 블록은 118,784바이트였다. 별도로 네트워크를 제외한 4 MiB 구성도 735,056바이트로 빌드했다. 같은 단계에서 문자 입력기, 앱 등록, LCD 절전, 체스, Wi-Fi 및 인터넷 시계, 브라우저의 HTTP·HTTPS·검색·이미지 처리를 다시 검사했다.
 - 최신 일반 펌웨어의 퀵드로우에서 GPIO0의 조기 발사와 정상 발사를 다시 확인했다. 정상 발사는 버튼을 누른 채로 249,756 µs가 기록됐고, LCD 발사 신호 전송은 5,996 µs였다.
+
+## DOOM Shareware Episode 1
+
+16 MiB용 DOOM 프로필에서 **Games → DOOM**을 연다. 왼쪽·오른쪽을 짧게 눌러 난이도 5개 중 하나를 고르고 한쪽을 길게 누르면 게임이 시작된다. 기본은 Hurt me plenty다. 사망하면 한쪽을 길게 눌러 현재 맵을 다시 시작한다. 조작 안내는 Settings → Controls에 있다.
+
+| 버튼 | 짧게 | 길게 |
+|---|---|---|
+| 왼쪽 GPIO0 | 왼쪽으로 약 10° 회전 | 전진 |
+| 오른쪽 GPIO35 | 오른쪽으로 약 10° 회전 | 사격, 계속 누르면 연사 |
+| 양쪽 | 일시정지 | 소유한 무기 중 다음 무기로 한 번 변경 |
+
+정면으로 문과 스위치에 접근하면 엔진의 Use를 실행한다. 잠긴 문은 열쇠가 필요하다. 출구는 정면에서 ±22.5° 이내로 접근한다. 일시정지 메뉴에는 Resume과 Exit가 있다. 짧게 눌러 선택을 옮기고 길게 눌러 확정한다. Exit는 Games로 돌아가며 세션을 저장하지 않는다.
+
+### 엔진 선택과 소스
+
+| 검토한 프로젝트 | 하드웨어와 메모리 처리 |
+|---|---|
+| [PixelRoot32 DOOM](https://docs.pixelroot32.org/examples/games/doom/) | PSRAM 없는 기존 ESP32 대상. [고정 버전의 C 코어](https://github.com/PixelRoot32-Game-Engine/PixelRoot32-Demo-Projects/tree/8dd93ff6ab3fe43e25e847317421bbfabbb0075c/games/doom)와 변환 도구를 사용한다. Arduino, PlatformIO, PixelRoot32 프레임워크는 링크하지 않는다. |
+| [rp2040-doom](https://github.com/kilograham/rp2040-doom) | 264 KiB RP2040에서 WHD/WHX, 짧은 포인터와 하드웨어 보간기를 활용한다. RP2040 전용 부분이 많다. |
+| [DIABLITO](https://github.com/aedile/DIABLITO) | ESP32-C6용 ESP-IDF 포트. 플래시 매핑, 16비트 포인터, 64 KiB 할당 영역을 사용한다. 320×168 버퍼 두 개만 107,520바이트다. |
+| [esp32-doom](https://github.com/espressif/esp32-doom) | 기존 ESP32용 PrBoom 계열로 외부 4 MiB RAM을 전제한다. |
+
+[linuxdoom-1.10](https://github.com/id-Software/DOOM/tree/master/linuxdoom-1.10)에서 파생된 GPLv2 포트로 BSP 렌더러, 충돌, 적 AI, 무기, 수직 자동 조준, 아이템 및 레벨 전환을 실행한다. 1993년 DOS 실행 파일과의 완전한 동작 일치는 확인하지 않았다. `main/doom/game.c`는 맵과 원본 스프라이트를 연결하고 키 검사, E1M8 보스, 전기톱, Nightmare 동작을 보완한다. `doom_app.c`는 화면, 입력, 시간, 작업과 자원 수명주기를 관리한다.
+
+원본 포트의 [고지](main/doom/NOTICE)와 [GPLv2](main/doom/COPYING)를 포함한다. `tools/prepare_doom.py`에 소스 버전과 변경 사항이 있고 실행 시 수정한 코어 전체를 `build-doom-source/core`에 생성한다. 게임 데이터는 id Software의 별도 이용 조건을 따른다. WAD, 변환본, 생성 인덱스, 펌웨어 및 기기 백업은 저장소에 배포하지 않는다. 바이너리를 재배포하기 전에는 전체 결합물의 라이선스 호환성과 대응 소스 제공 의무를 별도로 검토해야 한다.
+
+### DOOM 빌드와 저장 영역
+
+ESP-IDF v5.5.4 PowerShell에서 보유한 Shareware 1.9 `DOOM1.WAD`(4,196,020바이트)를 사용한다. 변환 시 SHA-256을 확인한다. 최초 소스 준비에는 Git과 네트워크가 필요하다. 설치 후에는 PC나 인터넷 없이 동작한다.
+
+```powershell
+python tools/prepare_doom.py C:\local\DOOM1.WAD
+idf.py -B build-doom -D SDKCONFIG=build-doom/sdkconfig -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.16mb;sdkconfig.doom' build
+idf.py -B build-doom-test -D SDKCONFIG=build-doom-test/sdkconfig -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.16mb;sdkconfig.doom;sdkconfig.doomtest' build
+```
+
+변환기는 9개 맵의 원본 lump와 팔레트, 벽·바닥, 무기, 적과 사물의 스프라이트를 임의 접근 가능한 이미지로 묶는다. 설치된 `game.bin`은 3,205,824바이트다. 게임을 시작할 때마다 LittleFS 크기와 매핑한 데이터의 SHA-256을 검사한다. 일치하지 않으면 게임 시작을 중단한다.
+
+| 영역 | 시작 | 크기 | 처리 |
+|---|---|---|---|
+| 기존 부트·파티션 표·설정 등 | `0x000000` | 4 MiB | 보존 |
+| app2 | `0x400000` | 3 MiB | 펌웨어만 업데이트 |
+| tinypc_fs 앞부분 | `0x700000` | 5.875 MiB | LittleFS 1,504블록 |
+| tinypc_fs 뒷부분 | `0xCE0000` | 3.125 MiB | 게임 데이터 읽기 전용 매핑 |
+
+**기존 기기에 9 MiB 초기화 이미지나 게임 데이터를 바로 쓰면 사용자 파일이 손상될 수 있다.** 파티션 표의 `tinypc_fs`는 9 MiB 그대로다. 마운트 시 자동 확장과 포맷은 끈다. 이 보드에서는 전체 백업과 실기 해시를 대조하고, 1,857번 블록이 사용 중이라 최초 축소를 중단했다. 승인 후 백업 사본에서 파일 하나를 옮겼고 16개 파일의 경로, SHA-256과 속성을 비교했다. 빈 데이터 블록 `0x702000`, 비활성 루트 `0x700000` 순서로 기록하고 축소된 볼륨을 검증한 뒤 게임을 설치했다. 다른 기기에는 이 주소의 변경 내역을 그대로 적용할 수 없다.
+
+사본 준비는 `tools/doom_shrink.c`를 프로젝트 LittleFS의 `lfs_util.c`와 함께 컴파일해 `doom_shrink before.bin repacked.bin`으로 실행한다. 예약 영역에 파일이 있으면 중단한다. `--relocate`는 평면 디렉터리의 파일 재배치를 허용한 경우에만 쓴다. `littlefs-python==0.19.2` 환경에서 `python tools/verify_doom_fs.py before.bin repacked.bin`으로 확인한다. 두 도구는 기판을 쓰지 않는다.
+
+이미 예약과 설치를 검증한 COM4의 일반 펌웨어만 갱신할 때는 다음 명령을 사용한다. 작은 app0·app1에 대한 빌드 경고가 있어도 app2에는 맞는다.
+
+```powershell
+python -m esptool --chip esp32 --port COM4 --baud 921600 write_flash --flash_size keep 0x400000 build-doom/tinypc.bin
+```
+
+### DOOM 검증 기록 · 2026-12-12
+
+ESP32-D0WDQ6 v1.1 COM4에서 `ninja -C build-doom-test -j 4`와 `ninja -C build-doom -j 4`로 빌드했다. 시험 이미지는 1,821,200바이트, 일반 이미지는 1,815,888바이트다. 기존 `ninja -C build-16mb -j 4` 구성도 1,615,760바이트로 빌드됐다. 별도 디렉터리에서 고정 소스를 다시 받아 데이터와 인덱스가 일치하는지 확인했다.
+
+- PC에서 `tools/doom_check.c`를 `main/doom/game.c`, 생성 코어와 함께 Zig cc로 빌드해 45개 조합별 180프레임과 사물 위치별 8방향 렌더링을 검사했다. 64비트 호스트는 포인터 크기를 고려해 레벨 메모리를 128 KiB 사용한다. 기존에는 E1M6 고난도에서 개체 일부가 빠질 수 있었으므로 생성 실패를 검사한다.
+- COM4 시험 펌웨어의 `main/doom/doom_test.inc`에서 5개 난이도 × 9개 맵 로딩, 첫 틱과 LCD 전송이 45회 모두 성공했다. Ultra-Violence E1M6에서 개체 440개, 레벨 할당 사용량 69,176바이트를 기록했다.
+- 가장 쉬운 난이도에서 시험 코드가 시작점부터 이동·회전·발사·대기 명령만 1,417틱 재생했다. 적 2명 처치와 획득 보너스 증가 2회, E1M2 진입 시 HP 59와 탄약 27을 확인했다. 이 재생은 4틱마다 그리므로 실시간 FPS 측정에서 제외했다.
+- 별도 위치 지정 시험에서 문 한 번 작동, 유지 중 중복 0회, 재접근 시 한 번 재작동을 확인했다. E1M2의 빨간 문은 열쇠 부여 전 0회, 후 1회 작동했고 103번 스위치가 소모됐다. 45° 비스듬한 출구 접근은 거부됐다. 일반 경로 E1M1→2→3→4→5→6→7→8과 비밀 경로 3→9→4를 각 맵에서 따로 확인했다. E1M8은 보스 두 명에게 시험 피해를 주고 666번 태그 바닥 하강과 최종 구역의 저체력 종료 판정을 확인했다.
+- 버튼 이벤트 주입으로 좌회전과 우회전 복귀, 전진, 사격(탄약 50→44), 권총에서 주먹으로 전환, 동시 누름의 중복 억제를 확인했다. 일시정지 500 ms 동안 레벨 시간이 그대로였고 재개 첫 프레임에 1틱 진행했다. 종료 후 Wi-Fi 재연결, 시간 동기화, System info와 Web 진입·홈 복귀를 확인했다.
+- 시험 펌웨어의 E1M1 첫 120프레임은 평균 22.51 FPS, 최장 프레임 108,832 µs(9.18 FPS)였다. 해당 시점의 내부 8비트 RAM은 여유 45,916바이트, 부팅 후 최저 45,740바이트, 최대 연속 19,456바이트였다. 5회 반복에서 엔진 해제 직후 여유는 224,936~224,944바이트, 최대 연속은 110,592바이트였다. 지속적인 감소는 관찰되지 않았다.
+- 일반 펌웨어 초기 시험에서 작은 할당들이 먼저 들어가 연속 화면 버퍼 확보에 실패했다. 레벨 메모리와 화면 버퍼를 처음부터 함께 예약하도록 수정했다. 최종 일반 펌웨어에서 USB 시리얼 DTR로 GPIO0을 구동해 홈 → Games → DOOM → 기본 난이도 → 왼쪽 짧게·길게 입력을 확인했다. E1M1 시작 구간 240프레임은 평균 24.16 FPS, 최장 프레임 45,892 µs(21.79 FPS), 347틱이었다. 120프레임 시점 RAM은 여유 45,912바이트, 최저 45,728바이트, 최대 연속 20,480바이트였다.
+- 최종 `verify_flash`에서 첫 4 MiB와 설치 전 백업, app2와 일반 이미지, LittleFS 전체와 재배치 사본, 게임 영역과 `game.bin`의 해시가 각각 일치했다. LittleFS 사용량은 49,152 / 6,160,384바이트였다.
+
+최저 FPS는 관측 구간에서 가장 긴 단일 프레임 간격의 역수다. 시작 구간의 수치를 전투나 다른 맵에 보장하지 않는다. LCD 색·깨짐과 GPIO35 및 두 물리 버튼의 손 조작감, 전체 에피소드의 연속 클리어, 모든 비밀문·무기·난이도의 원작 일치, 장시간 메모리 안정성은 미검증이다. 포트에서 일부 스위치의 텍스처 변화가 생략된다. 기존 게임·브라우저 프리셋·EasyMsg 인증 파일을 보존했으며 각 앱의 전체 기능 회귀 시험은 남아 있다. 다음 시험은 두 버튼으로 E1M2 이후를 진행하며 복잡한 장면의 FPS와 남은 메모리를 수집하는 것이다.
 
 ## 다음 단계
 

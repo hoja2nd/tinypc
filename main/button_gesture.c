@@ -13,7 +13,8 @@ static button_event_t hold_event(button_gesture_t *gesture, int64_t duration, bo
         gesture->hold_sent = true;
         return gesture->keys == BUTTON_LEFT ? BUTTON_EVENT_LEFT_EXTENDED : BUTTON_EVENT_BOTH_EXTENDED;
     }
-    if (!gesture->hold_sent && duration >= hold_us) {
+    int64_t threshold = gesture->fast_hold && gesture->keys != BUTTON_BOTH ? 135000 : hold_us;
+    if (!gesture->hold_sent && duration >= threshold) {
         gesture->hold_sent = true;
         if (gesture->keys == BUTTON_BOTH) {
             return BUTTON_EVENT_BOTH_HOLD;

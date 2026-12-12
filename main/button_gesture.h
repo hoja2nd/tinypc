@@ -25,6 +25,7 @@ typedef struct {
     int64_t released_us;
     bool hold_sent;
     bool extended_sent;
+    bool fast_hold;
 } button_gesture_t;
 
 button_event_t button_gesture_update(button_gesture_t *gesture, uint8_t pressed, int64_t now_us);
