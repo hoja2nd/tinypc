@@ -55,3 +55,15 @@ uint8_t buttons_sample(void)
     }
     return high_levels;
 }
+
+uint8_t buttons_raw_pressed(void)
+{
+    return (input[0].candidate ? 0 : BUTTON_LEFT) | (input[1].candidate ? 0 : BUTTON_RIGHT);
+}
+
+int64_t buttons_edge_us(uint8_t changed)
+{
+    if (changed == BUTTON_LEFT) return input[0].changed_at;
+    if (changed == BUTTON_RIGHT) return input[1].changed_at;
+    return input[0].changed_at > input[1].changed_at ? input[0].changed_at : input[1].changed_at;
+}

@@ -247,7 +247,7 @@ static void draw_setting_edit(const shell_t *shell)
 
 static const char *const controls[][6] = {
 #ifdef CONFIG_TINYPC_DOOM
-    {"DOOM", "Tap left/right  Turn", "Hold left  Walk", "Hold right  Fire", "Tap both  Pause", "Hold both  Next weapon"},
+    {"DOOM", "Tap left/right  Turn 45 deg", "Left 300 ms  Walk", "Right 300 ms  Fire", "Tap both  Pause", "Both 500 ms  Next weapon"},
     {"DOOM", "Face doors to open", "Face switches to use", "Face exits straight on", "Hold after death  Retry", NULL},
 #endif
     {"Navigation", "Tap left  Down / next", "Tap right  Up / previous", "Hold either  Open / select", "Tap both  Back", NULL},

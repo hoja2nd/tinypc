@@ -321,7 +321,7 @@ int doom_tic(doom_game_t *g, doom_input_t input)
     if (p->playerstate == P_PST_LIVE) {
         if (l->player->flags & MF_JUSTATTACKED) {
             l->player->flags &= ~MF_JUSTATTACKED;
-            cmd.angleturn = 0;
+            // Preserve a queued turn even during the chainsaw's forward lunge.
             cmd.forwardmove = 0xc800 / 512;
         }
         if (input.cycle) {

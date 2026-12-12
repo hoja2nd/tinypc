@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "button_events.h"
+#include "buttons.h"
 #include "display.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,6 +23,7 @@ static const char *const skills[] = {
 static const char *const pause_menu[] = {"Resume", "Exit"};
 enum { SELECT, RUN, PAUSE, DONE };
 enum { START, FRAME, STOP, CHECK };
+enum { TURN_45 = 65536 / 8, EDGE_COUNT = 32 };
 static struct {
     unsigned screen, skill, choice;
     const char *message;
@@ -31,10 +33,14 @@ static struct {
     doom_game_t *game;
     const uint8_t *data;
     esp_partition_mmap_handle_t mapping;
-    doom_input_t input;
+    uint8_t edges[EDGE_COUNT];
+    unsigned head, pending, left, right, walk, fire;
+#ifdef CONFIG_TINYPC_DOOM_TEST
+    uint8_t test_held;
+#endif
     int64_t next, start, prev, worst;
     unsigned frames, tics;
-    bool suspended, step, shot;
+    bool suspended;
 } session;
 
 static void memory(const char *stage)
@@ -84,6 +90,7 @@ static void reset_clock(void)
     session.start = session.prev = esp_timer_get_time();
     session.next = session.start * 35;
     session.frames = session.tics = session.worst = 0;
+    session.left = session.right = session.walk = session.fire = 0;
 }
 
 static void stats(void)
@@ -93,7 +100,33 @@ static void stats(void)
              session.frames, session.tics,
              (unsigned)(session.frames * 100000000LL / (session.prev - session.start)),
              (unsigned)(100000000LL / session.worst), (long long)session.worst);
+    ESP_LOGI("doom", "input left=%u right=%u walk_tics=%u fire_tics=%u pending=%u",
+             session.left, session.right, session.walk, session.fire, session.pending);
     memory("FRAME");
+}
+
+#ifdef CONFIG_TINYPC_DOOM_TEST
+static bool slow_display;
+#endif
+
+// The shell and worker run these operations synchronously. Only the polling
+// task updates the live button level, including during an LCD transfer.
+static doom_input_t next_command(uint8_t held)
+{
+    doom_input_t cmd = {.forward = held == BUTTON_LEFT, .attack = held == BUTTON_RIGHT};
+    if (session.pending) {
+        uint8_t edge = session.edges[session.head];
+        session.head = (session.head + 1) % EDGE_COUNT;
+        session.pending--;
+        if (edge == BUTTON_EVENT_LEFT_TAP) cmd.turn = TURN_45;
+        if (edge == BUTTON_EVENT_RIGHT_TAP) cmd.turn = -TURN_45;
+        cmd.cycle = edge == BUTTON_EVENT_BOTH_HOLD;
+    }
+    session.left += cmd.turn > 0;
+    session.right += cmd.turn < 0;
+    session.walk += cmd.forward;
+    session.fire += cmd.attack;
+    return cmd;
 }
 
 static int frame(void)
@@ -101,22 +134,27 @@ static int frame(void)
     int64_t now = esp_timer_get_time();
     // Keep fractional tic deadlines. A slow panel skips pictures, never game tics.
     for (int i = 0; i < 4 && session.next <= now * 35; i++) {
-        doom_input_t command = session.input;
-        command.forward |= session.step;
-        command.attack |= session.shot;
-        session.step = session.shot = false;
-        int result = doom_tic(session.game, command);
-        session.input.turn = 0;
-        session.input.cycle = false;
+        uint8_t held = button_events_doom_held((uint32_t)(session.next / 35));
+#ifdef CONFIG_TINYPC_DOOM_TEST
+        if (session.test_held) held = session.test_held;
+#endif
+        int result = doom_tic(session.game, next_command(held));
         if (result) return result;
         session.tics++;
         session.next += 1000000;
     }
     int result = present();
+    unsigned report_every = 120;
+#ifdef CONFIG_TINYPC_DOOM_TEST
+    if (slow_display) {
+        report_every = 20;
+        if (session.frames % 3 == 0) vTaskDelay(pdMS_TO_TICKS(150));
+    }
+#endif
     now = esp_timer_get_time();
     if (now - session.prev > session.worst) session.worst = now - session.prev;
     session.prev = now;
-    if (++session.frames % 120 == 0) stats();
+    if (++session.frames % report_every == 0) stats();
     return result;
 }
 
@@ -168,7 +206,7 @@ static void request(unsigned command)
 
 static void release(void)
 {
-    button_events_fast_hold(false);
+    button_events_doom(false);
     if (session.task) {
         request(STOP);
         session.task = NULL;
@@ -199,10 +237,8 @@ static void finish(void)
 static void resume(void)
 {
     session.screen = RUN;
-    session.step = session.shot = false;
-    session.input = (doom_input_t){0};
     display_fill(0, 123, 240, 12, 0);
-    button_events_fast_hold(true);
+    button_events_doom(true);
     reset_clock();
 }
 
@@ -249,16 +285,21 @@ static app_action_t input(void *ctx, button_event_t e)
     bool tap = e == BUTTON_EVENT_LEFT_TAP || e == BUTTON_EVENT_RIGHT_TAP;
     if (session.screen == RUN) {
         switch (e) {
-        case BUTTON_EVENT_LEFT_TAP: session.input.turn += 1820; break;
-        case BUTTON_EVENT_RIGHT_TAP: session.input.turn -= 1820; break;
-        case BUTTON_EVENT_LEFT_HOLD: session.step = session.input.forward = true; break;
-        case BUTTON_EVENT_RIGHT_HOLD: session.shot = session.input.attack = true; break;
-        case BUTTON_EVENT_RELEASE: session.input.forward = session.input.attack = false; break;
-        case BUTTON_EVENT_BOTH_HOLD: session.input.cycle = true; break;
+        case BUTTON_EVENT_LEFT_TAP:
+        case BUTTON_EVENT_RIGHT_TAP:
+        case BUTTON_EVENT_BOTH_HOLD:
+            // Backpressure instead of merging turns or overwriting an edge.
+            while (session.pending == EDGE_COUNT) {
+                doom_frame();
+                if (!doom_playing()) return APP_KEEP;
+            }
+            session.edges[(session.head + session.pending) % EDGE_COUNT] = e;
+            session.pending++;
+            break;
         case BUTTON_EVENT_BOTH_TAP:
             session.screen = PAUSE;
             session.choice = 0;
-            button_events_fast_hold(false);
+            button_events_doom(false);
             stats();
             return APP_REDRAW_PAGE;
         default: break;

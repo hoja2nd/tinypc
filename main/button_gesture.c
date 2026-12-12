@@ -7,13 +7,14 @@ static const int64_t extended_us = 1400000;
 
 static button_event_t hold_event(button_gesture_t *gesture, int64_t duration, bool held)
 {
-    if (duration >= extended_us && (gesture->keys == BUTTON_LEFT || gesture->keys == BUTTON_BOTH) &&
+    if (!gesture->doom && duration >= extended_us && (gesture->keys == BUTTON_LEFT || gesture->keys == BUTTON_BOTH) &&
         !gesture->extended_sent && (held || !gesture->hold_sent)) {
         gesture->extended_sent = true;
         gesture->hold_sent = true;
         return gesture->keys == BUTTON_LEFT ? BUTTON_EVENT_LEFT_EXTENDED : BUTTON_EVENT_BOTH_EXTENDED;
     }
-    int64_t threshold = gesture->fast_hold && gesture->keys != BUTTON_BOTH ? 135000 : hold_us;
+    int64_t threshold = hold_us;
+    if (gesture->doom) threshold = gesture->keys == BUTTON_BOTH ? 500000 : 300000;
     if (!gesture->hold_sent && duration >= threshold) {
         gesture->hold_sent = true;
         if (gesture->keys == BUTTON_BOTH) {
@@ -65,4 +66,18 @@ button_event_t button_gesture_update(button_gesture_t *gesture, uint8_t pressed,
         return BUTTON_EVENT_NONE;
     }
     return finish(gesture, pressed, now_us, now_us);
+}
+
+button_event_t button_gesture_doom(button_gesture_t *gesture, uint8_t pressed, uint8_t raw,
+                                   int64_t now_us, uint8_t *held)
+{
+    // A pending release or second contact inhibits a hold immediately. Wait
+    // for debounce to confirm the edge before committing a tap or a chord.
+    *held = 0;
+    if (pressed == gesture->keys && raw != pressed) return BUTTON_EVENT_NONE;
+    button_event_t event = button_gesture_update(gesture, pressed, now_us);
+    gesture->doom = gesture->keys != 0;
+    if (gesture->hold_sent && !gesture->released_us && raw == pressed && pressed != BUTTON_BOTH)
+        *held = pressed;
+    return event;
 }

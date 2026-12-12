@@ -28,8 +28,8 @@ static int face(p_level_t *l, int special)
     return -1;
 }
 
-// Starting from a fresh E1M1, send only tic commands. No player relocation,
-// inventory grants, or map edits in this replay. Render every fourth tic.
+// Legacy engine-level demo with fine turns. This is a map regression check,
+// not a replay of the 45-degree button controls. Render every fourth tic.
 static void walk_hangar(void)
 {
     static const char route[] =
@@ -94,8 +94,11 @@ static void check_finale(doom_game_t *g)
     ESP_LOGI("doom", "bosses=%d lowered=%d victory=%d", bosses, lowered, rc);
 }
 
+static void check_turns(void);
+
 static void check_maps(void)
 {
+    check_turns();
     walk_hangar();
     doom_input_t idle = {0};
     unsigned passed = 0;
@@ -178,18 +181,90 @@ static void check_maps(void)
     }
 }
 
+static void check_gestures(void)
+{
+    static const int lengths[] = {50, 100, 200, 290, 299, 300, 310, 499, 500, 1600};
+    for (unsigned i = 0; i < sizeof lengths / sizeof lengths[0]; ++i) {
+        int duration = lengths[i];
+        for (uint8_t key = BUTTON_LEFT; key <= BUTTON_BOTH; ++key) {
+            int threshold = key == BUTTON_BOTH ? 500 : 300;
+            button_gesture_t b = {0};
+            uint8_t held;
+            int64_t start = 1000000;
+            button_event_t tap = key == BUTTON_LEFT ? BUTTON_EVENT_LEFT_TAP :
+                                 key == BUTTON_RIGHT ? BUTTON_EVENT_RIGHT_TAP : BUTTON_EVENT_BOTH_TAP;
+            button_event_t hold = key == BUTTON_LEFT ? BUTTON_EVENT_LEFT_HOLD :
+                                  key == BUTTON_RIGHT ? BUTTON_EVENT_RIGHT_HOLD : BUTTON_EVENT_BOTH_HOLD;
+            for (int ms = 0; ms < duration; ms += 5) {
+                button_event_t e = button_gesture_doom(&b, key, key, start + ms*1000, &held);
+                assert(e == (ms == threshold ? hold : BUTTON_EVENT_NONE));
+                assert(held == (ms >= threshold && key != BUTTON_BOTH ? key : 0));
+            }
+            int64_t end = start + duration*1000;
+            // Last raw sample during release debounce can be past the threshold.
+            assert(button_gesture_doom(&b, key, 0, end+20000, &held) == BUTTON_EVENT_NONE && !held);
+            button_event_t e = button_gesture_doom(&b, 0, 0, end, &held);
+            assert(!held && e == (duration < threshold ? tap :
+                                  duration == threshold ? hold : BUTTON_EVENT_NONE));
+            assert(button_gesture_doom(&b, 0, 0, end+30000, &held) == BUTTON_EVENT_NONE && !held);
+        }
+        ESP_LOGI("doom", "duration=%d single=%s both=%s OK", duration,
+                 duration < 300 ? "turn" : "hold", duration < 500 ? "pause" : "cycle");
+    }
+    // A second contact before the single threshold cancels the individual
+    // action even if debouncing that contact takes us past 300 ms.
+    button_gesture_t b = {0};
+    uint8_t held;
+    assert(!button_gesture_doom(&b, BUTTON_LEFT, BUTTON_LEFT, 1000, &held));
+    assert(!button_gesture_doom(&b, BUTTON_LEFT, BUTTON_BOTH, 310000, &held) && !held);
+    assert(!button_gesture_doom(&b, BUTTON_BOTH, BUTTON_BOTH, 291000, &held));
+    assert(!button_gesture_doom(&b, BUTTON_RIGHT, BUTTON_RIGHT, 780000, &held));
+    assert(button_gesture_doom(&b, 0, 0, 900000, &held) == BUTTON_EVENT_BOTH_TAP && !held);
+    assert(!button_gesture_doom(&b, BUTTON_RIGHT, BUTTON_RIGHT, 1000000, &held));
+    assert(button_gesture_doom(&b, BUTTON_RIGHT, BUTTON_RIGHT, 1300000, &held) == BUTTON_EVENT_RIGHT_HOLD);
+    assert(held == BUTTON_RIGHT);
+    assert(!button_gesture_doom(&b, BUTTON_BOTH, BUTTON_BOTH, 1400000, &held) && !held);
+    assert(!button_gesture_doom(&b, BUTTON_LEFT, BUTTON_LEFT, 2000000, &held) && !held);
+    assert(!button_gesture_doom(&b, 0, 0, 2100000, &held) && !held);
+    // Shared menu timing must remain unchanged.
+    assert(!button_gesture_update(&b, BUTTON_LEFT, 3000000));
+    assert(!button_gesture_update(&b, BUTTON_LEFT, 3349999));
+    assert(button_gesture_update(&b, BUTTON_LEFT, 3350000) == BUTTON_EVENT_LEFT_HOLD);
+    ESP_LOGI("doom", "staggered chords, immediate release and menu OK");
+}
+
+static void check_turns(void)
+{
+    button_gesture_t b = {0};
+    uint8_t held;
+    // Defer every engine tick until 32 complete presses have been queued.
+    for (int i = 0; i < EDGE_COUNT; i++) {
+        int64_t start = 1000000 + 100000*i;
+        uint8_t key = i % 2 ? BUTTON_RIGHT : BUTTON_LEFT;
+        assert(!button_gesture_doom(&b, key, key, start, &held));
+        input(NULL, button_gesture_doom(&b, 0, 0, start+50000, &held));
+    }
+    assert(session.pending == EDGE_COUNT);
+    p_level_t *l = doom_world(session.game);
+    angle_t angle = l->player->angle;
+    for (int i = 0; i < EDGE_COUNT; i++) {
+        doom_input_t cmd = next_command(0);
+        assert(!cmd.attack && !cmd.forward && !cmd.cycle);
+        assert(!doom_tic(session.game, cmd));
+        assert(l->player->angle == angle + (i % 2 ? 0 : ANG45));
+    }
+    assert(!session.pending && !next_command(0).turn);
+    ESP_LOGI("doom", "32 queued alternating turns exact OK");
+}
+
 void doom_hardware_test(void)
 {
     size_t total, avail;
     storage_space(&total, &avail);
     ESP_LOGI("doom", "test cpu=%d files=%u/%u", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, total-avail, total);
-    button_gesture_t b = {0};
-    assert(button_gesture_update(&b, BUTTON_LEFT, 1000) == BUTTON_EVENT_NONE);
-    b.fast_hold = true;
-    assert(button_gesture_update(&b, BUTTON_BOTH, 45000) == BUTTON_EVENT_NONE);
-    assert(button_gesture_update(&b, BUTTON_BOTH, 395000) == BUTTON_EVENT_BOTH_HOLD);
-    assert(button_gesture_update(&b, BUTTON_RIGHT, 450000) == BUTTON_EVENT_NONE);
-    assert(button_gesture_update(&b, 0, 470000) == BUTTON_EVENT_NONE);
+    check_gestures();
+    button_events_doom_test();
+    ESP_LOGI("doom", "hold history and release timing OK");
     for (int pass = 0; pass < 5; pass++) {
         for (int n = 0; n < 150 && wifi_service_status()!=WIFI_STATUS_CONNECTED; n++) vTaskDelay(100);
         ESP_LOGI("doom", "pass=%d wifi=%d", pass, wifi_service_status());
@@ -209,20 +284,20 @@ void doom_hardware_test(void)
             }
             if (f==8) {
                 ESP_LOGI("doom", "returned=%d", l->player->angle==a);
-                input(NULL, BUTTON_EVENT_LEFT_HOLD);
+                session.test_held = BUTTON_LEFT;
             }
             if (f==19) {
-                input(NULL, BUTTON_EVENT_RELEASE);
-                input(NULL, BUTTON_EVENT_RIGHT_HOLD);
+                session.test_held = BUTTON_RIGHT;
             }
             if (f==60) {
-                input(NULL, BUTTON_EVENT_RELEASE);
+                session.test_held = 0;
                 input(NULL, BUTTON_EVENT_BOTH_HOLD);
             }
             vTaskDelay(1);
             doom_frame();
         }
         if (!doom_playing()) break;
+        session.test_held = 0;
         ESP_LOGI("doom", "moved=%d ammo=%d weapon=%d", x!=l->player->x || y!=l->player->y,
                  (int)l->playerState.ammo[0], (int)l->playerState.readyweapon);
         input(NULL, BUTTON_EVENT_BOTH_TAP);
@@ -245,4 +320,5 @@ void doom_hardware_test(void)
     }
     for (int n = 0; n < 150 && wifi_service_status()!=WIFI_STATUS_CONNECTED; n++) vTaskDelay(100);
     ESP_LOGI("doom", "RESTORED wifi=%d", wifi_service_status());
+    slow_display = true;
 }

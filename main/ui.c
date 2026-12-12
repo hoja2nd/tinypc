@@ -20,9 +20,9 @@ const char *ui_tr(const char *text)
 {
     static const struct { const char *english, *korean; } names[] = {
 #ifdef CONFIG_TINYPC_DOOM
-        {"Tap left/right  Turn", "좌우 짧게  회전"}, {"Hold left  Walk", "왼쪽 길게  전진"},
-        {"Hold right  Fire", "오른쪽 길게  사격"}, {"Tap both  Pause", "양쪽 짧게  일시정지"},
-        {"Hold both  Next weapon", "양쪽 길게  무기 변경"}, {"Face doors to open", "문 앞에서 자동 열기"},
+        {"Tap left/right  Turn 45 deg", "좌우 짧게  45도 회전"}, {"Left 300 ms  Walk", "왼쪽 300 ms  전진"},
+        {"Right 300 ms  Fire", "오른쪽 300 ms  사격"}, {"Tap both  Pause", "양쪽 짧게  일시정지"},
+        {"Both 500 ms  Next weapon", "양쪽 500 ms  무기 변경"}, {"Face doors to open", "문 앞에서 자동 열기"},
         {"Face switches to use", "스위치 앞에서 작동"}, {"Face exits straight on", "출구는 정면으로 접근"},
         {"Hold after death  Retry", "사망 후 길게  재시작"}, {"Resume", "계속하기"}, {"Exit", "나가기"},
         {"Episode complete", "에피소드 완료"}, {"Game data unavailable", "게임 데이터 확인 필요"},
