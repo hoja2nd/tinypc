@@ -22,10 +22,10 @@
 enum { SEARCH_BYTES = 128 * 1024, RECEIVE_LIMIT = 512 * 1024, REDIRECT_LIMIT = 3,
        REQUEST_MS = 16000, CONNECT_MS = 8000, CHUNK = 1024 };
 
-static bool parse_url(const char *url, struct http_parser_url *parts)
+static bool parse_limited(const char *url, struct http_parser_url *parts, size_t limit)
 {
     size_t length = strlen(url);
-    if (length > WEB_URL_LIMIT || strchr(url, '#') || (strncasecmp(url, "https://", 8) && strncasecmp(url, "http://", 7))) {
+    if (length > limit || strchr(url, '#') || (strncasecmp(url, "https://", 8) && strncasecmp(url, "http://", 7))) {
         return false;
     }
     for (const unsigned char *byte = (const unsigned char *)url; *byte; ++byte) {
@@ -56,6 +56,11 @@ static bool parse_url(const char *url, struct http_parser_url *parts)
         }
     }
     return true;
+}
+
+static bool parse_url(const char *url, struct http_parser_url *parts)
+{
+    return parse_limited(url, parts, WEB_URL_LIMIT);
 }
 
 static void normalize_path(char *path)
@@ -134,10 +139,10 @@ bool web_resolve(const char *base, const char *target, char address[WEB_URL_LIMI
     return true;
 }
 
-static bool query_url(const char *prefix, const char *query, char address[WEB_URL_LIMIT + 1])
+bool web_query_url(const char *prefix, const char *query, char address[WEB_URL_LIMIT + 1])
 {
     static const char hex[] = "0123456789ABCDEF";
-    if (!*query) {
+    if (!*query || strlen(prefix) > WEB_URL_LIMIT) {
         return false;
     }
     strcpy(address, prefix);
@@ -162,7 +167,7 @@ static bool query_url(const char *prefix, const char *query, char address[WEB_UR
 
 bool web_search_url(const char *query, char address[WEB_URL_LIMIT + 1])
 {
-    return query_url("https://lite.duckduckgo.com/lite/?kl=kr-kr&q=", query, address);
+    return web_query_url("https://lite.duckduckgo.com/lite/?kl=kr-kr&q=", query, address);
 }
 
 web_site_t web_search_site(const char *address)
@@ -189,7 +194,7 @@ web_site_t web_search_site(const char *address)
 bool web_site_search_url(web_site_t site, const char *query, char address[WEB_URL_LIMIT + 1])
 {
     if (site == WEB_SITE_WIKIPEDIA) {
-        return query_url("https://ko.wikipedia.org/w/index.php?fulltext=1&search=", query, address);
+        return web_query_url("https://ko.wikipedia.org/w/index.php?fulltext=1&search=", query, address);
     }
     return site == WEB_SITE_DDG && web_search_url(query, address);
 }
@@ -288,6 +293,8 @@ bool web_result_url(const char *href, size_t length, char address[WEB_URL_LIMIT 
 
 typedef struct {
     html_reader_t html;
+    char *json;
+    bool json_type;
     char field[25];
     char value[WEB_URL_LIMIT + 1];
     char location[WEB_URL_LIMIT + 1];
@@ -307,6 +314,7 @@ typedef struct {
 
 static size_t receive_limit(const response_t *response)
 {
+    if (response->json) return response->capacity;
     return response->html.search && !response->html.wikipedia ? SEARCH_BYTES : RECEIVE_LIMIT;
 }
 
@@ -328,6 +336,10 @@ static void store_header(response_t *response)
         response->error = "Compressed content unsupported";
     } else if (strcasecmp(response->field, "content-type") == 0) {
         size_t type = strcspn(value, "; ");
+        if (response->json) {
+            response->json_type = type == 16 && !strncasecmp(value, "application/json", type);
+            return;
+        }
         response->plain = type == 10 && strncasecmp(value, "text/plain", type) == 0;
         bool html = type == 9 && strncasecmp(value, "text/html", type) == 0;
         if (type == 10 && strncasecmp(value, "image/jpeg", type) == 0) {
@@ -392,6 +404,8 @@ static int headers_done(http_parser *parser)
         store_header(response);
     }
     response->status = parser->status_code;
+    if (response->json && response->status >= 200 && !response->json_type)
+        response->error = "Expected JSON";
     if (response->html.search && (response->plain || response->format)) {
         response->error = "Search response is not HTML";
     }
@@ -412,6 +426,17 @@ static int read_body(http_parser *parser, const char *bytes, size_t length)
 {
     response_t *response = parser->data;
     if (response->done) {
+        return 0;
+    }
+    if (response->json) {
+        if (length >= response->capacity - response->body_bytes || memchr(bytes, 0, length)) {
+            response->error = "Invalid or oversized JSON";
+            response->done = true;
+        } else {
+            memcpy(response->json + response->body_bytes, bytes, length);
+            response->body_bytes += length;
+            response->json[response->body_bytes] = 0;
+        }
         return 0;
     }
     if (response->format) {
@@ -488,7 +513,7 @@ static bool again(ssize_t result, bool secure)
 static const char *request(response_t *response, const char *address, int64_t deadline, const atomic_bool *cancelled)
 {
     struct http_parser_url parts;
-    if (!parse_url(address, &parts)) {
+    if (!parse_limited(address, &parts, response->json ? WEB_API_URL_LIMIT : WEB_URL_LIMIT)) {
         return "Invalid HTTP or HTTPS address";
     }
     bool secure = parts.field_data[UF_SCHEMA].len == 5;
@@ -502,11 +527,12 @@ static const char *request(response_t *response, const char *address, int64_t de
     const char *authority = ipv6 ? host - 1 : host;
     unsigned port = parts.port ? parts.port : secure ? 443 : 80;
     const char *origin = authority + strcspn(authority, "/?");
-    char message[WEB_URL_LIMIT + 170];
+    char message[WEB_API_URL_LIMIT + 170];
     int length = snprintf(message, sizeof(message), "GET %s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: TinyPC/1\r\n"
-                          "Accept: text/html, text/plain, image/jpeg, image/png\r\n"
+                          "Accept: %s\r\n"
                           "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                          *origin == '/' ? "" : "/", origin, (int)(origin - authority), authority);
+                          *origin == '/' ? "" : "/", origin, (int)(origin - authority), authority,
+                          response->json ? "application/json" : "text/html, text/plain, image/jpeg, image/png");
     if (length < 0 || (size_t)length >= sizeof(message)) {
         return "Address too long";
     }
@@ -607,6 +633,21 @@ static const char *request(response_t *response, const char *address, int64_t de
         return NULL;
     }
     return "Request timed out or cancelled";
+}
+
+bool web_fetch_json(const char *address, char *out, size_t capacity, const atomic_bool *cancelled)
+{
+    if (!capacity || strncmp(address, "https://", 8)) return false;
+    response_t *res = calloc(1, sizeof *res);
+    if (!res) return false;
+    res->json = out;
+    res->capacity = capacity;
+    const char *error = request(res, address, esp_timer_get_time() + REQUEST_MS*1000LL, cancelled);
+    bool ok = !error && res->status == 200 && res->json_type && res->done && res->body_bytes;
+    if (!ok && !atomic_load(cancelled))
+        ESP_LOGW("weather", "HTTP %u %s", res->status, error ? error : "unexpected response");
+    free(res);
+    return ok;
 }
 
 static bool fetch(response_t *response, web_document_t *document, web_search_results_t *search, const char *address,

@@ -1,11 +1,11 @@
 if(CONFIG_TINYPC_DIAGNOSTICS)
     set(app_sources "bringup.c")
 else()
-    set(app_sources "shell.c" "button_events.c" "button_gesture.c" "text_editor.c" "text_input_view.c" "storage.c" "ui.c" "quickdraw.c" "quickdraw_rank.c" "quickdraw_scene.c" "chess_app.cpp")
+    set(app_sources "shell.c" "button_events.c" "button_gesture.c" "text_editor.c" "morse.c" "text_input_view.c" "storage.c" "ui.c" "quickdraw.c" "quickdraw_rank.c" "quickdraw_scene.c" "chess_app.cpp")
 endif()
 if(CONFIG_TINYPC_NETWORKING)
     list(APPEND app_sources "wifi_service.c" "wifi_app.c" "system_clock.c" "web_app.c" "web_catalog.c"
-         "web_document.c" "web_fetch.c" "web_image.c")
+         "web_document.c" "web_fetch.c" "web_image.c" "weather.c" "weather_api.c")
     list(APPEND app_sources "easymsg_discovery.c" "easymsg_app.c" "easymsg_identity.c" "easymsg_crypto.c"
          "easymsg_service.c" "easymsg_wire.c")
 endif()

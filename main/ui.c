@@ -19,6 +19,26 @@ void ui_set_language(ui_language_t next)
 const char *ui_tr(const char *text)
 {
     static const struct { const char *english, *korean; } names[] = {
+        {"Input Method", "입력 방식"}, {"Binary Selection", "이진 선택"}, {"Morse Code", "모스 부호"},
+        {"Binary", "이진 선택"}, {"Morse", "모스"}, {"Submit", "입력 완료"}, {"Continue", "계속 입력"},
+        {"Symbols", "특수문자"}, {"Back", "뒤로"}, {"Confirm letter first", "문자 먼저 확정"},
+        {"Invalid code", "올바르지 않은 부호"}, {"Code is full", "부호 길이 초과"},
+        {"Tap left/right  Dot/dash", "좌우 짧게  점 / 선"}, {"Hold left  Confirm letter", "왼쪽 길게  문자 확정"},
+        {"Hold right  Delete", "오른쪽 길게  삭제"}, {"Tap both  Space", "양쪽 짧게  공백"},
+        {"Hold both  Input menu", "양쪽 길게  입력 메뉴"}, {"No automatic confirmation", "자동 확정 없음"},
+        {"Confirm before Submit", "제출 전 문자 확정"}, {"Symbols  All punctuation", "특수문자  기호 선택"},
+        {"Back  Leave editor", "뒤로  입력 화면 종료"},
+        {"Weather", "날씨"}, {"Current Weather", "현재 날씨"}, {"Hourly Forecast", "시간별 예보"},
+        {"Weekly Forecast", "주간 예보"}, {"Change Location", "지역 변경"}, {"Search city", "도시 검색"},
+        {"Current  Tap for menu", "현재 날씨  짧게 메뉴"},
+        {"Forecast  Tap to page", "예보  짧게 페이지 이동"}, {"Hold both  Exit weather", "양쪽 길게  날씨 종료"},
+        {"Updating", "갱신 중"}, {"Stale", "오래됨"},
+        {"No forecast", "예보 없음"}, {"No results", "검색 결과 없음"}, {"Failed", "갱신 실패"},
+        {"Save error", "저장 실패"},
+        {"Clear", "맑음"}, {"Cloudy", "흐림"}, {"Some clouds", "구름 조금"}, {"Fog", "안개"},
+        {"Rain", "비"}, {"Snow", "눈"}, {"Thunderstorm", "뇌우"}, {"Drizzle", "이슬비"},
+        {"Searching", "검색 중"}, {"Search failed", "검색 실패"}, {"Time sync", "시각 동기화"},
+        {"City name is full", "도시 이름 길이 초과"}, {"Enter a city", "도시 이름 입력"},
 #ifdef CONFIG_TINYPC_DOOM
         {"Tap left/right  Turn 45 deg", "좌우 짧게  45도 회전"}, {"Left 300 ms  Walk", "왼쪽 300 ms  전진"},
         {"Right 300 ms  Fire", "오른쪽 300 ms  사격"}, {"Tap both  Pause", "양쪽 짧게  일시정지"},

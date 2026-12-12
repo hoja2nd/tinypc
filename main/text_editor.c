@@ -5,6 +5,15 @@
 
 static const char lower[] = "abcdefghijklmnopqrstuvwxyz";
 static const char upper[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const char text_ascii_symbols[] = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+_Static_assert(sizeof text_ascii_symbols == 33, "all printable ASCII punctuation");
+static input_method_t selected;
+
+input_method_t text_input_method(void) { return selected; }
+void text_set_input_method(input_method_t method)
+{
+    selected = method == INPUT_MORSE ? INPUT_MORSE : INPUT_BINARY;
+}
 static const char symbols[] = "0123456789.,!?@#$%&*+-=/:_";
 static const char full_symbols[] = "0123456789.,!?@#$%&*+-=/:_" "\"'()<>[]{}\\^`|;~";
 
@@ -32,7 +41,7 @@ static void reset_candidates(text_editor_t *editor)
 
 void text_editor_start(text_editor_t *editor)
 {
-    *editor = (text_editor_t){.limit = TEXT_EDITOR_LIMIT};
+    *editor = (text_editor_t){.limit = TEXT_EDITOR_LIMIT, .morse = selected == INPUT_MORSE};
     reset_candidates(editor);
 }
 
@@ -58,6 +67,9 @@ bool text_editor_set(text_editor_t *editor, const char *value)
     }
     memmove(editor->text, value, length + 1);
     editor->length = length;
+    editor->code[0] = 0;
+    editor->morse_notice = MORSE_OK;
+    editor->mode_menu = editor->symbol_menu = false;
     reset_candidates(editor);
     return true;
 }
@@ -151,8 +163,71 @@ void text_editor_set_mode(text_editor_t *editor, text_mode_t mode)
     reset_candidates(editor);
 }
 
+static text_input_action_t morse_handle(text_editor_t *e, button_event_t event)
+{
+    bool tap = event == BUTTON_EVENT_LEFT_TAP || event == BUTTON_EVENT_RIGHT_TAP;
+    bool hold = event == BUTTON_EVENT_LEFT_HOLD || event == BUTTON_EVENT_RIGHT_HOLD;
+    if (!tap && !hold && event != BUTTON_EVENT_BOTH_TAP && event != BUTTON_EVENT_BOTH_HOLD)
+        return TEXT_INPUT_KEEP;
+    e->morse_notice = MORSE_OK;
+    size_t n = strlen(e->code);
+    if (e->mode_menu || e->symbol_menu) {
+        unsigned count = e->symbol_menu ? sizeof text_ascii_symbols - 1 : MORSE_MENU_COUNT;
+        if (tap) {
+            e->mode_choice = (e->mode_choice + (event == BUTTON_EVENT_LEFT_TAP ? 1 : count - 1)) % count;
+        } else if (!hold) {
+            e->symbol_menu = e->mode_menu = false;
+        } else if (e->symbol_menu) {
+            e->symbol_menu = false;
+            if (!append(e, text_ascii_symbols[e->mode_choice])) return TEXT_INPUT_FULL;
+        } else {
+            e->mode_menu = false;
+            switch (e->mode_choice) {
+            case MORSE_SUBMIT:
+                if (!n) return TEXT_INPUT_FINISH;
+                e->morse_notice = MORSE_PENDING;
+                break;
+            case MORSE_CONTINUE: break;
+            case MORSE_CASE:
+                text_editor_set_mode(e, e->mode == TEXT_UPPER ? TEXT_LOWER : TEXT_UPPER);
+                break;
+            case MORSE_SYMBOLS:
+                if (n) e->morse_notice = MORSE_PENDING;
+                else {
+                    e->mode_choice = 0;
+                    e->symbol_menu = true;
+                }
+                break;
+            case MORSE_BACK: return TEXT_INPUT_BACK;
+            }
+        }
+    } else if (tap) {
+        if (n == MORSE_MAX) e->morse_notice = MORSE_TOO_LONG;
+        else {
+            e->code[n] = event == BUTTON_EVENT_LEFT_TAP ? '.' : '-';
+            e->code[n+1] = 0;
+        }
+    } else if (event == BUTTON_EVENT_LEFT_HOLD) {
+        char c = morse_decode(e->code, e->mode == TEXT_UPPER);
+        if (!c) e->morse_notice = MORSE_INVALID;
+        else if (!append(e, c)) return TEXT_INPUT_FULL;
+        else e->code[0] = 0;
+    } else if (event == BUTTON_EVENT_RIGHT_HOLD) {
+        if (n) e->code[n-1] = 0;
+        else text_editor_undo(e);
+    } else if (event == BUTTON_EVENT_BOTH_TAP) {
+        if (n) e->morse_notice = MORSE_PENDING;
+        else if (!text_editor_space(e)) return TEXT_INPUT_FULL;
+    } else {
+        e->mode_choice = MORSE_SUBMIT;
+        e->mode_menu = true;
+    }
+    return TEXT_INPUT_REDRAW;
+}
+
 text_input_action_t text_editor_handle(text_editor_t *editor, button_event_t event)
 {
+    if (editor->morse) return morse_handle(editor, event);
     if (editor->mode_menu) {
         if (event == BUTTON_EVENT_LEFT_TAP || event == BUTTON_EVENT_RIGHT_TAP) {
             editor->mode_choice = (editor->mode_choice + (event == BUTTON_EVENT_LEFT_TAP ? 1 : TEXT_MODE_COUNT - 1)) % TEXT_MODE_COUNT;

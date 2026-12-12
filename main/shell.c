@@ -21,6 +21,7 @@
 #include "nvs_flash.h"
 #include "quickdraw.h"
 #include "storage.h"
+#include "text_editor.h"
 #include "ui.h"
 #ifdef CONFIG_TINYPC_DOOM
 #include "doom/doom_app.h"
@@ -32,6 +33,7 @@
 #include "web_document.h"
 #include "wifi_app.h"
 #include "wifi_service.h"
+#include "weather.h"
 #endif
 
 enum {
@@ -40,7 +42,7 @@ enum {
 };
 
 typedef enum { HOME, SETTINGS, SETTING_EDIT, SYSTEM_INFO, CONTROLS } view_t;
-typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SHOW_CONTROLS, LANGUAGE, SETTINGS_COUNT } setting_t;
+typedef enum { BRIGHTNESS, SCREEN_TIMEOUT, SHOW_CONTROLS, LANGUAGE, INPUT_METHOD, SETTINGS_COUNT } setting_t;
 
 static const uint16_t timeout_seconds[] = {0, 15, 30, 60, 120, 300};
 enum { TIMEOUT_COUNT = sizeof(timeout_seconds) / sizeof(timeout_seconds[0]) };
@@ -82,11 +84,14 @@ static const char *const event_names[] = {
     "none", "left_tap", "right_tap", "both_tap", "left_hold", "right_hold", "both_hold",
     "left_extended", "both_extended", "press", "release", "app_update", "network_update",
 };
-static const char *const settings_items[] = {"Brightness", "Screen timeout", "Controls", "Language"};
+static const char *const settings_items[] = {"Brightness", "Screen timeout", "Controls", "Language", "Input Method"};
+static const char *const methods[] = {"Binary Selection", "Morse Code"};
 static const char *const language_names[] = {"English", "한국어"};
 #if CONFIG_TINYPC_PLATFORM_TESTS
+static const char input_key[] = "input_test";
 static const char *const language_key = "language_test";
 #else
+static const char input_key[] = "input_v1";
 static const char *const language_key = "language_v1";
 #endif
 static bool brightness_valid(uint8_t brightness)
@@ -106,6 +111,10 @@ static void load_settings(shell_t *shell)
         return;
     }
     shell->storage_ready = true;
+    uint8_t method;
+    if (nvs_get_u8(shell->settings, input_key, &method) == ESP_OK && method < INPUT_METHOD_COUNT)
+        text_set_input_method(method);
+    ESP_LOGI(TAG, "INPUT_METHOD %s", methods[text_input_method()]);
     uint8_t stored_language;
     if (nvs_get_u8(shell->settings, language_key, &stored_language) == ESP_OK && stored_language < UI_LANGUAGE_COUNT) {
         ui_set_language((ui_language_t)stored_language);
@@ -140,6 +149,14 @@ static bool save_setting(shell_t *shell)
 {
     if (!shell->storage_ready) {
         return false;
+    }
+    if (shell->setting == INPUT_METHOD) {
+        if (shell->preview == text_input_method()) return true;
+        if (nvs_set_u8(shell->settings, input_key, shell->preview) != ESP_OK ||
+            nvs_commit(shell->settings) != ESP_OK) return false;
+        text_set_input_method(shell->preview);
+        ESP_LOGI(TAG, "INPUT_METHOD_SAVED %s", methods[text_input_method()]);
+        return true;
     }
     if (shell->setting == LANGUAGE) {
         if (shell->preview == ui_language()) {
@@ -205,22 +222,30 @@ static void setting_value(char value[12], setting_t setting, uint8_t option)
 static void draw_settings(const shell_t *shell)
 {
     for (unsigned row = 0; row < SETTINGS_COUNT; ++row) {
-        int y = 27 + row * 22;
+        int y = 25 + row * 19;
         uint16_t background = row == shell->setting ? UI_SELECTED : UI_BG;
         char value[12];
-        ui_row(MARGIN, y, BODY_WIDTH, 21, ui_tr(settings_items[row]), row == shell->setting);
-        if (row == LANGUAGE) {
+        ui_row(MARGIN, y, BODY_WIDTH, 18, ui_tr(settings_items[row]), row == shell->setting);
+        if (row == INPUT_METHOD) {
+            ui_line(157, y + 1, 75, ui_tr(text_input_method() == INPUT_MORSE ? "Morse" : "Binary"), UI_ACCENT, background);
+        } else if (row == LANGUAGE) {
             ui_line(159, y + 2, 73, language_names[ui_language()], UI_ACCENT, background);
         } else if (row != SHOW_CONTROLS) {
             setting_value(value, row, row == BRIGHTNESS ? shell->brightness : shell->timeout_index);
             ui_line(170, y + 2, 62, value, UI_ACCENT, background);
         }
     }
-    line(117, shell->notice ? ui_tr(shell->notice) : "", UI_ACCENT);
+    line(119, shell->notice ? ui_tr(shell->notice) : "", UI_ACCENT);
 }
 
 static void draw_setting_edit(const shell_t *shell)
 {
+    if (shell->setting == INPUT_METHOD) {
+        for (unsigned i = 0; i < INPUT_METHOD_COUNT; ++i)
+            ui_row(MARGIN, 27 + i*25, BODY_WIDTH, 24, ui_tr(methods[i]), i == shell->preview);
+        line(117, shell->notice ? ui_tr(shell->notice) : "", UI_ACCENT);
+        return;
+    }
     if (shell->setting == LANGUAGE) {
         for (unsigned i = 0; i < UI_LANGUAGE_COUNT; ++i) {
             ui_row(MARGIN, 27 + i * 25, BODY_WIDTH, 24, language_names[i], i == shell->preview);
@@ -252,12 +277,17 @@ static const char *const controls[][6] = {
 #endif
     {"Navigation", "Tap left  Down / next", "Tap right  Up / previous", "Hold either  Open / select", "Tap both  Back", NULL},
     {"Home and power", "Tap both  Screen off", "Any button  Screen on", "Hold both 1.4 s  Power off", "Release both for deep sleep", "Right button  Wake"},
-    {"Text input", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Back; keeps draft", "Hold both  Input modes"},
+    {"Binary Selection", "Tap left/right  Pick group", "Hold left  Undo / delete", "Hold right  Space", "Tap both  Back; keeps draft", "Hold both  Input modes"},
     {"Finish text", "Start at the full group", "Hold left 1.4 s  Finish", "Release early  Delete", "Hold either to select a mode", NULL},
+    {"Morse Code", "Tap left/right  Dot/dash", "Hold left  Confirm letter", "Hold right  Delete", "Tap both  Space", "Hold both  Input menu"},
+    {"Morse Code", "No automatic confirmation", "Confirm before Submit", "Symbols  All punctuation", "Back  Leave editor", NULL},
+#ifdef CONFIG_TINYPC_NETWORKING
+    {"Weather", "Current  Tap for menu", "Forecast  Tap to page", "Hold either  Open / select", "Tap both  Back", "Hold both  Exit weather"},
+#endif
     {"Settings", "Tap left/right  Adjust", "Hold either  Save", "Tap both  Cancel edit", "Hold both  Return home", NULL},
     {"Chess", "Tap left/right  Move focus", "Hold either  Confirm", "Tap both  Back one step", "Hold both  Leave chess", NULL},
     {"Quickdraw", "Tap left/right  Change tab", "Hold either  Start duel", "Left button  Fire", "Both buttons  Back", NULL},
-    {"Web", "Search  Address or words", "Hold left 1.4 s  Finish", "Hold either  Page actions", "Tap left/right  Turn page", "Tap both  Back"},
+    {"Web", "Search  Address or words", "Hold either  Page actions", "Tap left/right  Turn page", "Tap both  Back", NULL},
     {"EasyMsg", "Right  Read older", "Left  Scroll down", "Left at bottom  Type", "Hold both in chat  Retry", "Tap both  Back"},
 };
 enum { CONTROL_PAGES = sizeof(controls) / sizeof(controls[0]) };
@@ -388,6 +418,7 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
                 shell->view = CONTROLS;
             } else {
                 shell->preview = shell->setting == BRIGHTNESS ? shell->brightness :
+                                 shell->setting == INPUT_METHOD ? text_input_method() :
                                  shell->setting == LANGUAGE ? ui_language() : shell->timeout_index;
                 shell->view = SETTING_EDIT;
             }
@@ -406,6 +437,8 @@ static app_action_t dispatch_builtin(void *context, button_event_t event)
             } else {
                 shell->notice = "Could not save";
             }
+        } else if (shell->setting == INPUT_METHOD) {
+            shell->preview = move_choice(shell->preview, event, INPUT_METHOD_COUNT);
         } else if (shell->setting == LANGUAGE) {
             shell->preview = move_choice(shell->preview, event, UI_LANGUAGE_COUNT);
         } else if (shell->setting == SCREEN_TIMEOUT) {
@@ -472,6 +505,7 @@ static const app_t *const apps[] = {
     &wifi_app,
     &web_app,
     &easymsg_app,
+    &weather_app,
 #endif
 };
 enum { APP_COUNT = sizeof(apps) / sizeof(apps[0]), GAME_COUNT = sizeof(games) / sizeof(games[0]) };
@@ -622,6 +656,42 @@ static void route_input(shell_t *shell, button_event_t event)
     }
 }
 
+#ifdef CONFIG_TINYPC_WEATHER_TEST
+#include "weather_test.h"
+static void test_weather_regression(shell_t *shell)
+{
+    weather_test_run();
+    shell->home_choice = 2;
+    route_input(shell, BUTTON_EVENT_LEFT_HOLD);
+    for (unsigned i = 0; i < GAME_COUNT; i++) {
+        route_input(shell, BUTTON_EVENT_LEFT_HOLD);
+        assert(shell->active_app == games[i]);
+        if (games[i] == &doom_app) {
+            route_input(shell, BUTTON_EVENT_LEFT_HOLD);
+            assert(doom_playing());
+            for (int frame = 0; frame < 20; frame++) {
+                vTaskDelay(1);
+                doom_frame();
+            }
+            route_input(shell, BUTTON_EVENT_BOTH_TAP);
+            assert(!doom_playing());
+            route_input(shell, BUTTON_EVENT_LEFT_HOLD);
+            assert(doom_playing());
+            doom_frame();
+            route_input(shell, BUTTON_EVENT_BOTH_TAP);
+            route_input(shell, BUTTON_EVENT_LEFT_TAP);
+            route_input(shell, BUTTON_EVENT_LEFT_HOLD);
+        } else route_input(shell, BUTTON_EVENT_BOTH_TAP);
+        assert(shell->games_open && !shell->active_app);
+        route_input(shell, BUTTON_EVENT_LEFT_TAP);
+    }
+    route_input(shell, BUTTON_EVENT_BOTH_TAP);
+    shell->home_choice = 0;
+    render_home(shell, true, 0);
+    ESP_LOGI("wx-test", "GAMES_PASS");
+}
+#endif
+
 void app_main(void)
 {
     shell_t shell = {.view = HOME};
@@ -721,6 +791,9 @@ void app_main(void)
     log_view(&shell);
 
     bool screen_asleep = false;
+#ifdef CONFIG_TINYPC_WEATHER_TEST
+    test_weather_regression(&shell);
+#endif
 #ifdef CONFIG_TINYPC_DOOM_TEST
     doom_hardware_test();
     render_home(&shell, true, shell.home_choice);
@@ -766,7 +839,13 @@ void app_main(void)
             timeout = remaining > 0 ? pdMS_TO_TICKS(remaining / 1000) + 1 : 0;
         }
 #ifdef CONFIG_TINYPC_NETWORKING
-        if (!screen_asleep && !shell.active_app && !shell.games_open && timeout > pdMS_TO_TICKS(1000)) {
+        if (shell.active_app == &weather_app) {
+            if (weather_poll() && !screen_asleep) {
+                weather_app.draw(&shell, false);
+                log_view(&shell);
+            }
+            if (timeout > pdMS_TO_TICKS(1000)) timeout = pdMS_TO_TICKS(1000);
+        } else if (!screen_asleep && !shell.active_app && !shell.games_open && timeout > pdMS_TO_TICKS(1000)) {
             timeout = pdMS_TO_TICKS(1000);
         }
 #endif
@@ -800,6 +879,10 @@ void app_main(void)
         }
 #endif
         if (event == BUTTON_EVENT_APP_UPDATE) {
+#ifdef CONFIG_TINYPC_NETWORKING
+            // Weather consumes worker results at the top of the loop, even with the LCD off.
+            if (shell.active_app == &weather_app) continue;
+#endif
 #ifdef CONFIG_TINYPC_NETWORK_TESTS
             if (!shell.active_app && !screen_asleep && web_app_test_take_flow()) {
                 shell.active_app = &web_app;

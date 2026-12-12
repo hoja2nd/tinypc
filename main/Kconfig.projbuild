@@ -34,4 +34,9 @@ menu "TinyPC"
         depends on TINYPC_DOOM && COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
         default n
 
+    config TINYPC_WEATHER_TEST
+        bool "Run Weather and input integration checks on boot"
+        depends on TINYPC_DOOM && COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
+        default n
+
 endmenu

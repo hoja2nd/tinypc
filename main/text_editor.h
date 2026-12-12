@@ -4,6 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "button_gesture.h"
+#include "morse.h"
+
+typedef enum { INPUT_BINARY, INPUT_MORSE, INPUT_METHOD_COUNT } input_method_t;
+typedef enum { MORSE_SUBMIT, MORSE_CONTINUE, MORSE_CASE, MORSE_SYMBOLS, MORSE_BACK, MORSE_MENU_COUNT } morse_item_t;
+typedef enum { MORSE_OK, MORSE_INVALID, MORSE_PENDING, MORSE_TOO_LONG } morse_notice_t;
+input_method_t text_input_method(void);
+void text_set_input_method(input_method_t method);
+extern const char text_ascii_symbols[];
 
 enum { TEXT_EDITOR_LIMIT = 256 };
 
@@ -21,6 +29,9 @@ typedef struct {
     bool ascii_symbols;
     bool can_finish_on_hold;
     bool delete_on_release;
+    bool morse, symbol_menu;
+    char code[MORSE_MAX + 1];
+    morse_notice_t morse_notice;
 } text_editor_t;
 
 typedef enum {

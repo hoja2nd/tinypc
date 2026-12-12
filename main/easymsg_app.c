@@ -564,3 +564,16 @@ void easymsg_app_test_history(void)
     ESP_LOGI("easymsg", "CHAT_SCROLL_BEFORE_COMPOSE_PASS");
 }
 #endif
+
+#ifdef CONFIG_TINYPC_WEATHER_TEST
+#include "weather_test.h"
+void test_easymsg_input(void)
+{
+    text_editor_start_ascii(&draft, TEXT_EDITOR_LIMIT);
+    go(COMPOSE);
+    test_input_screen(&easymsg_app, &draft, false);
+    assert(page == MESSAGES && !saving_draft);
+    text_editor_start(&draft);
+    go(DEVICES);
+}
+#endif

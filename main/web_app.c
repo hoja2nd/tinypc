@@ -1233,3 +1233,21 @@ void web_app_test_menu(void)
     ESP_LOGI("web-test", "TWO_ROW_MENU_AND_PRESET_EDITS_PASS");
 }
 #endif
+
+#ifdef CONFIG_TINYPC_WEATHER_TEST
+#include "weather_test.h"
+void test_web_inputs(void)
+{
+    open_browser(NULL);
+    assert(browser);
+    view(SEARCH);
+    test_input_screen(&web_app, &browser->search_input, false);
+    view(SITE_SEARCH);
+    test_input_screen(&web_app, &browser->portal_input, false);
+    start_site_input(SITE_NAME, "");
+    test_input_screen(&web_app, &browser->site_input, false);
+    start_site_input(SITE_URL, "");
+    test_input_screen(&web_app, &browser->site_input, false);
+    close_browser(NULL);
+}
+#endif

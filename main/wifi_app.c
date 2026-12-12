@@ -404,3 +404,14 @@ const app_t wifi_app = {
     .button_lifecycle = true,
     .private_input = true,
 };
+
+#ifdef CONFIG_TINYPC_WEATHER_TEST
+#include "weather_test.h"
+void test_wifi_input(void)
+{
+    open(NULL);
+    open_password();
+    test_input_screen(&wifi_app, &password, true);
+    close(NULL);
+}
+#endif
